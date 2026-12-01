@@ -21,14 +21,21 @@ with TemporaryDirectory(prefix='lili-package-', dir=os.environ.get('TMPDIR') or 
     zip_path = module.build('v' + version, out)
     with ZipFile(zip_path) as archive:
         assert archive.testzip() is None
-        assert archive.namelist() == ['LiLiBanque/' + n for n in sorted(module.EXPECTED)], archive.namelist()
-        assert all(n.startswith('LiLiBanque/') for n in archive.namelist())
+        assert archive.namelist() == ['LiLiBanque/' + n for n in module.EXPECTED] + [
+            'LiLiBanqueJournal/LiLiBanqueJournal.toc', 'LiLiBanqueJournal/Storage.lua',
+        ], archive.namelist()
         assert not any(n.startswith(('tests/', 'fixtures/')) for n in archive.namelist())
         toc = archive.read('LiLiBanque/LiLiBanque.toc').decode()
         assert '## Interface: 16001' in toc
         assert '## SavedVariables: LiLiBanqueDB\n' in toc, 'account upload must remain DB-only'
         assert '## SavedVariablesPerCharacter: LiLiBanqueState\n' in toc
         assert '## Author: La Bande à Li Li\n' in toc
+        assert '## Dependencies: LiLiBanqueJournal\n' in toc
+        journal = archive.read('LiLiBanqueJournal/LiLiBanqueJournal.toc').decode()
+        assert '## Interface: 16001\n' in journal
+        assert '## SavedVariables: LiLiBanqueJournal\n' in journal
+        assert f'## Version: {version}\n' in journal
+        assert [line for line in journal.splitlines() if line and not line.startswith('#')] == ['Storage.lua']
         # Load order: data layer, transport, sync, export, then the addon and its window.
         listed = [l for l in toc.splitlines() if l and not l.startswith('#')]
         assert listed == ['Core.lua', 'Wire.lua', 'Sync.lua', 'Export.lua', 'Addon.lua', 'UI.lua'], listed

@@ -8,7 +8,7 @@ local function hasnt(s,p) assert(not (type(s)=='string' and s:find(p,1,true)),to
 local MOCK=assert(loadfile(ROOT..'/tests/wowmock.lua'))()
 local NOW
 local function load(rows)
-    NOW=200000; LiLiBanqueDB=nil; LiLiBanqueState=nil
+    NOW=200000; LiLiBanqueDB=nil; LiLiBanqueState=nil; LiLiBanqueJournal=nil
     MOCK.install()
     SOUNDKIT={IG_MAINMENU_OPTION_CHECKBOX_ON=856}; PlaySound=function() end
     C_ChatInfo={RegisterAddonMessagePrefix=function() return 0 end,SendAddonMessage=function() return 0 end,InChatMessagingLockdown=function() return false end,AreOutgoingAddonChatMessagesRestricted=function() return false end}

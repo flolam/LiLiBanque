@@ -3,6 +3,7 @@ local A={guild='La Bande à Li Li',newLines=0,nextBank=0,nextQuery=0,nextRoster=
 -- Enum.PlayerInteractionType.GuildBanker = 10 (PlayerInteractionManagerConstantsDocumentation, Forever 1.60.1).
 local GUILD_BANKER=10
 local KINDS={deposit=true,withdraw=true,repair=true,withdrawForTab=true,buyTab=true,depositSummary=true}
+local MONEY_UNCONFIRMED='Journal d’or : cache inchangé, relevé précédent conservé'
 local floor=math.floor
 local function shortError(err)
     local s=tostring(err==nil and '?' or err):gsub('^.-AddOns[/\\]LiLiBanque[/\\]',''):gsub('[\r\n]+',' ')
@@ -100,10 +101,13 @@ function A:init()
     local name=safe(GetUnitName,'player',true)
     if not name then local first,last=safe(UnitName,'player'); if first then name=first..(last and last~='' and ' '..last or '') end end
     if not name or name=='' or name=='Unknown' then self.status='Nom du personnage pas encore disponible'; return end
-    local db,state,err=C.init(LiLiBanqueDB,uiState(),self.guild)
+    local db,_,err=C.init(LiLiBanqueDB,nil,self.guild)
     if not db then self.status=err; return end
     if db.guild~=self.guild then self.status='Données d’une autre guilde : relevé suspendu'; return end
-    LiLiBanqueDB,LiLiBanqueState=db,state; self.db,self.state,self.name=db,state,name
+    local state=uiState()
+    local journal=C.accountJournal(db,LiLiBanqueJournal,state,name,now())
+    LiLiBanqueDB,LiLiBanqueJournal=db,journal
+    self.db,self.state,self.journal,self.name=db,state,journal,name
     db.stock=db.stock or {}
     if not self.last and state.lastScan then self.last=C.copy(state.lastScan) end
     if not self.sync then
@@ -111,10 +115,12 @@ function A:init()
         self.prefixOK=registration==true or registration==0 or registration==1
         -- This guild authorizes all accessible tabs on the officer channel, not GUILD.
         local function stockAccess(tab,snapshot) return self:stockAccess(tab,snapshot) end
-        self.sync=S.new(db,state,name,self.guild,function(msg)
+        self.sync=S.new(db,journal,name,self.guild,function(msg)
             if not self.prefixOK or not self:active() or not C_ChatInfo or not C_ChatInfo.SendAddonMessage then return 9 end
             return C_ChatInfo.SendAddonMessage(S.PREFIX,msg,'OFFICER')
-        end,clock,now,{canShare=stockAccess,canRead=stockAccess,onReceived=function()
+        end,clock,now,{canShare=stockAccess,canRead=stockAccess,onConflict=function(tab,at)
+            self:stockConflict(tab,at)
+        end,onReceived=function()
             self.stockPeerUpdates=(self.stockPeerUpdates or 0)+1
             self:updateUI()
         end})
@@ -129,7 +135,7 @@ function A:remind()
     if not next(self.db.ledger) and #self.db.bankMoney==0 then return end
     local at=now(); local lastReminder=self.state.lastReminderAt
     if type(lastReminder)=='number' and at-lastReminder<7200 then return end
-    local scan=C.bankScanTime(self.db,self.state,at)
+    local scan=C.bankScanTime(self.db,self.journal,at)
     local baseline=scan
     if not baseline then
         for _,m in ipairs(self.db.bankMoney) do
@@ -173,7 +179,9 @@ function A:recordMoney()
 end
 function A:startBankRequest()
     if not self:active() or not self.bankOpen then return end
-    if not self.pending then self.pending=true; self.requestedAt=clock(); self.attempts=0; self.emptyAt=nil end
+    if not self.pending then
+        self.pending=true; self.requestedAt=clock(); self.attempts=0; self.emptyAt=nil; self.unchangedMoney=nil
+    end
     self.nextQuery=clock()+2; self.status='Relevé en cours…'
     local ok,err=pcall(QueryGuildBankLog,(MAX_GUILDBANK_TABS or 8)+1)
     if not ok then self.lastApiError=shortError(err); self:finish(false,'journal refusé par le jeu : '..shortError(err)) end
@@ -185,7 +193,7 @@ function A:request()
     if clock()>=self.nextEvents then self.nextEvents=clock()+30; safe(QueryGuildEventLog) end
 end
 function A:finish(ok,reason)
-    self.pending=false; self.emptyAt=nil; self.nextBank=clock()+30
+    self.pending=false; self.emptyAt=nil; self.unchangedMoney=nil; self.moneyUnconfirmed=nil; self.nextBank=clock()+30
     local last={at=now(),ok=ok,reason=reason,newLines=ok and self.newLines or 0,lines=self.lastCount or 0}
     self.last=last; if self.state then self.state.lastScan=C.copy(last) end
     self.status=ok and 'Prêt' or reason
@@ -194,19 +202,33 @@ function A:finish(ok,reason)
     elseif ok and self.newLines>0 then printFR(text) end
     self:updateUI()
 end
+function A:finishUnchanged()
+    -- Neither the saved time nor the shared officer scan time advances.
+    self.pending=false; self.emptyAt=nil; self.unchangedMoney=nil; self.nextBank=clock()+30; self.newLines=0
+    self.moneyUnconfirmed=true; self.status=MONEY_UNCONFIRMED
+    self:updateUI()
+end
 function A:finishEmpty()
     local tabs=safe(GetNumGuildBankTabs)
     self.newLines=0; self.lastCount=0
-    if self.db then C.scan(self.db,self.state,'ledger',{},now(),self.name) end
+    if self.db then C.scan(self.db,self.journal,'ledger',{},now(),self.name) end
     self:finish(false,tabs==0 and 'journal d’or vide (aucun onglet acheté)' or 'journal d’or vide ou non autorisé pour ce rang')
 end
 function A:gapText()
     local gaps=self.db and self.db.gaps or {}
     local gap=gaps[#gaps]; if not gap then return nil end
-    local detail=self.state and self.state.lastGap
+    local detail=self.journal and self.journal.lastGap
     local from=detail and detail.at==gap.at and detail.from
     local first=from and safe(date,'%d/%m %H:%M',from) or 'un relevé précédent de date inconnue'
     return 'des dépôts ont pu être perdus entre '..first..' et '..(safe(date,'%d/%m %H:%M',gap.at) or '?')..' : vérifiez sur le site.'
+end
+local function sameMoneyRows(previous,rows)
+    if not previous or #previous~=#rows then return false end
+    for i,r in ipairs(rows) do
+        local old=previous[i]
+        if r.kind~=old.kind or r.name~=old.name or r.copper~=old.copper then return false end
+    end
+    return true
 end
 function A:scanMoney()
     if not self:active() or not self.bankOpen or not self.pending then return end
@@ -214,6 +236,7 @@ function A:scanMoney()
     if type(n)~='number' or n<0 or n>1000 or n~=floor(n) then return self:finish(false,'journal illisible (droits ou cache)') end
     -- An answer to the item log can arrive first: wait a little before calling it empty.
     if n==0 then self.emptyAt=self.emptyAt or clock(); return end
+    self.emptyAt=nil
     local rows={}; local at=now(); local skipped=0
     for i=1,n do
         local kind,name,copper,y,m,d,h=safe(GetGuildBankMoneyTransaction,i)
@@ -227,17 +250,25 @@ function A:scanMoney()
             if kind=='depositSummary' and not name then name='' end
             local ts,p=C.age(at,y,m,d,h)
             local r={id='validate',kind=kind,name=name,copper=copper,ts=ts,tsPrecision=p,source=self.name,seenAt=at}
-            if not C.valid('ledger',r) or h==nil then
+            local valid=C.valid('ledger',r)
+            -- Native ages can omit hours when a coarser positive unit is supplied.
+            local completeAge=type(h)=='number' and h>=0 or h==nil and p>3600
+            if not valid or not completeAge then
                 self.attempts=(self.attempts or 0)+1
-                if self.attempts>=3 then return self:finish(false,'journal incomplet (ligne '..i..' : nom pas encore chargé)') end
-                self.status='Noms pas encore chargés, nouvel essai…'; self.nextQuery=clock()+2; self:updateUI(); return
+                local reason=not valid and 'nom pas encore chargé' or 'âge pas encore chargé'
+                if self.attempts>=3 then return self:finish(false,'journal incomplet (ligne '..i..' : '..reason..')') end
+                self.status='Journal incomplet, nouvel essai…'; self.nextQuery=clock()+2; self:updateUI(); return
             end
             r.id=nil; r.source=nil; r.seenAt=nil; rows[#rows+1]=r
         end
     end
     self.skipped=skipped; self.lastCount=#rows
+    -- The item and gold logs emit the same unindexed event. An identical
+    -- native window is no evidence of a new reply. Keep awaiting the gold log.
+    if sameMoneyRows(self.journal.moneyRows,rows) then self.unchangedMoney=true; return end
     local gap
-    self.newLines,gap=C.scan(self.db,self.state,'ledger',order(rows,false),at,self.name)
+    self.newLines,gap=C.scan(self.db,self.journal,'ledger',order(rows,false),at,self.name)
+    self.journal.moneyRows=rows
     if gap then
         printFR('|cffff6060Attention : '..self:gapText()..'|r')
         safe(PlaySound,SOUNDKIT and SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON or 856)
@@ -260,7 +291,7 @@ function A:scanEvents()
         if not C.valid('events',r) or h==nil then return end
         r.id=nil; rows[#rows+1]=r
     end
-    local added=C.scan(self.db,self.state,'events',order(rows,true),at,self.name)
+    local added=C.scan(self.db,self.journal,'events',order(rows,true),at,self.name)
     if added>0 and self.sync.q:size()<500 then self.sync:hello() end
 end
 function A:scanRoster()
@@ -272,7 +303,7 @@ function A:scanRoster()
         local name,rankName,rankIndex,level,_,_,note,officerNote,online,_,classFile=safe(GetGuildRosterInfo,i)
         if type(name)~='string' or type(level)~='number' or not classFile then return end
         members[name]={fullName=name,level=level,classFile=classFile,rankIndex=rankIndex,rankName=rankName,note=note or '',online=online==true}
-        if canNote then members[name].officerNote=officerNote or '' end
+        if canNote and type(officerNote)=='string' then members[name].officerNote=officerNote end
     end
     self.db.roster={scannedAt=now(),members=members}; self.db.scannedBy[self.name]=now()
 end
@@ -315,10 +346,31 @@ function A:startStock()
     self.stockDue=clock()+STOCK_DEBOUNCE
     self.stockStatus='Coffre : relevé en cours…'
 end
+local function canRescanConflict(self,tab,at)
+    local bank=_G.GuildBankFrame
+    local s=self.db and self.db.stock[tab]
+    return self.bankOpen and bank and bank.mode=='bank' and safe(bank.IsVisible,bank)==true
+        and safe(GetCurrentGuildBankTab)==tab and s and s.scannedAt==at and self:stockAccess(tab,s)
+end
+function A:stockConflict(tab,at)
+    -- The digest is a wakeup, not evidence. Do not open or select anything.
+    if self.stockScan or now()<=at or not canRescanConflict(self,tab,at) then return end
+    self:startStock()
+    if self.stockScan then self.stockScan.conflictTab,self.stockScan.conflictAt=tab,at end
+end
+local function sameStock(a,b,slotsOnly)
+    if not a or not b or (not slotsOnly and (a.name~=b.name or a.icon~=b.icon)) then return false end
+    for i,s in pairs(a.slots) do
+        local other=b.slots[i]
+        if not other or s.item~=other.item or s.count~=other.count or s.name~=other.name or s.quality~=other.quality then return false end
+    end
+    for i in pairs(b.slots) do if not a.slots[i] then return false end end
+    return true
+end
 function A:observeStockTab(t)
     local selected=safe(GetCurrentGuildBankTab)
     if selected~=self.stockTab then
-        self.stockTab=selected
+        self.stockTab=selected; self.stockObserved=nil
         -- A selection change voids the prior query, event and empty confirmation.
         -- Schedule the newly displayed tab even if no slot event arrived yet.
         if self.stockScan and self.stockScan.pending then self.stockScan=nil end
@@ -341,6 +393,14 @@ end
 function A:queryStock(scan,tab)
     local _,_,viewable=stockTabInfo(self,tab)
     if viewable~=true then return self:finishStock('onglet non visible pour ce rang ; relevé précédent conservé') end
+    -- Unindexed events can come from another tab. Keep the pre-query content
+    -- (or our last reading within this continuous selection) to detect a
+    -- stale yet fully readable cache without trusting the event's origin.
+    if not scan.secondEmpty and scan.conflictTab then
+        scan.baseline=self:readStock(tab) -- only a demonstrable post-query change can resolve a conflict
+    elseif not scan.secondEmpty and self.db.stock[tab] then
+        scan.baseline=self.stockObserved or self:readStock(tab)
+    end
     scan.pending=tab; scan.askedAt=clock(); scan.readAt=nil; scan.issued=false
     self.stockNextQuery=scan.askedAt+STOCK_SPACING
     local ok,err=pcall(QueryGuildBankTab,tab)
@@ -391,6 +451,14 @@ function A:readStock(tab)
     return {name=name,icon=icon,scannedAt=now(),scannedBy=self.name,slots=slots},items
 end
 function A:tickStock(t)
+    local conflict=self.stockScan
+    if conflict and conflict.conflictTab then
+        if not canRescanConflict(self,conflict.conflictTab,conflict.conflictAt) then
+            self.stockScan=nil; self.stockDue=nil; self.stockStatus=nil
+        elseif t-conflict.started>=12 then
+            return self:finishStock(conflict.pendingReason or 'conflit non confirmé ; relevé précédent conservé')
+        end
+    end
     local selected=self:observeStockTab(t)
     if self.stockRefresh and not self.stockScan then
         self.stockRefresh=nil; self:startStock()
@@ -427,7 +495,19 @@ function A:tickStock(t)
     if scan.readAt and t>=scan.readAt then
         local snapshot,items=self:readStock(tab)
         local old=self.db.stock[tab]
-        if snapshot and items==0 and not scan.secondEmpty and (not old or old.name~=snapshot.name or next(old.slots)) then
+        local unchanged=sameStock(snapshot,old)
+        if unchanged and not scan.conflictTab then
+            self.stockObserved=snapshot
+            return self:finishStock()
+        elseif snapshot and (scan.conflictTab and (unchanged or not scan.baseline)
+            or old and sameStock(snapshot,scan.baseline) and (scan.conflictTab or not sameStock(snapshot,old,true))) then
+            -- A stale cache (even nonempty) cannot replace a confirmed stock.
+            -- Wait for another signal for the same pending query.
+            scan.readAt=nil
+            scan.pendingReason='cache inchangé ; relevé précédent conservé'
+            self.stockStatus='Coffre : '..scan.pendingReason
+            self:updateUI(); return
+        elseif snapshot and items==0 and not scan.secondEmpty and (not old or old.name~=snapshot.name or next(old.slots)) then
             -- All nil getters can also mean a cold cache. A first empty read
             -- could erase a peer's stock too: require a second query and event.
             scan.readAt=nil; scan.confirmAt=t+STOCK_SPACING
@@ -435,10 +515,10 @@ function A:tickStock(t)
             self.stockStatus='Coffre : '..scan.pendingReason
             self:updateUI(); return
         elseif snapshot then
-            if old and type(old.scannedAt)=='number' and old.scannedAt>snapshot.scannedAt then
-                return self:finishStock('relevé plus récent déjà disponible')
+            if old and type(old.scannedAt)=='number' and old.scannedAt>=snapshot.scannedAt then
+                return self:finishStock('relevé aussi récent ou plus récent déjà disponible')
             end
-            self.db.stock[tab]=snapshot
+            self.db.stock[tab]=snapshot; self.stockObserved=snapshot
             if self.sync and self.sync.stockUpdated then self.sync:stockUpdated(tab) end
             return self:finishStock()
         else scan.pendingReason=items; scan.readAt=t+STOCK_SPACING end
@@ -466,15 +546,30 @@ local function journalItem(link)
     local item,label=inner:gsub('|r$',''):match('^|H(item:%d+[:%d%-]*)|h%[([^|]+)%]|h$')
     if item and #item<=240 and journalText(label,240) then return item,label end
 end
+local function sameItemMovement(r,s)
+    -- A relative age changing on its own is not a new window.
+    return type(s)=='table' and r.kind==s.kind and r.actor==s.actor and r.item==s.item and r.label==s.label
+        and r.count==s.count and r.source==s.source and r.destination==s.destination
+end
 local function sameWindow(a,b)
     if not a or not b or #a~=#b then return false end
-    for i,r in ipairs(a) do
-        local s=b[i]
-        -- A relative age changing on its own is not a new window.
-        if type(s)~='table' or r.kind~=s.kind or r.actor~=s.actor or r.item~=s.item or r.label~=s.label
-            or r.count~=s.count or r.source~=s.source or r.destination~=s.destination then return false end
-    end
+    for i,r in ipairs(a) do if not sameItemMovement(r,b[i]) then return false end end
     return true
+end
+local function itemWindowAdvanced(rows,previous)
+    -- Native item rows are newest first. A coherent preloaded window which
+    -- prepends entries to the previous window can be observed without claiming
+    -- a new server response. A disjoint or backwards cache is not evidence.
+    if not rows or not previous or #rows<#previous or sameWindow(rows,previous) then return false end
+    for offset=1,#rows-1 do
+        local n=#rows-offset
+        if n<=#previous and (#rows==#previous or n==#previous) then
+            local matches=true
+            for i=1,n do if not sameItemMovement(rows[offset+i],previous[i]) then matches=false; break end end
+            if matches then return true end
+        end
+    end
+    return false
 end
 function A:itemJournalTab(tab)
     local name,_,viewable=stockTabInfo(self,tab)
@@ -529,10 +624,10 @@ function A:observeItemJournalQuery(tab)
     local previous=self:itemJournalView(tab)
     -- A shorter window might be valid, but might also be a truncated cache.
     -- Preserve known rows when the client cannot disambiguate those cases.
-    -- A first read may observe an already-loaded native window; it does not
-    -- claim the server refreshed it. For updates keep the previous capture
-    -- unless the client shows a different coherent window after the query.
-    self.itemLogRead={tab=tab,name=name,baseline=previous and baseline,minRows=math.max(baseline and #baseline or 0,previous and #previous.rows or 0),
+    -- A first read or a demonstrable advance may observe a native window
+    -- already in cache. Otherwise require a coherent change after the query.
+    local advanced=previous and itemWindowAdvanced(baseline,previous.rows)
+    self.itemLogRead={tab=tab,name=name,baseline=previous and not advanced and baseline or nil,minRows=math.max(baseline and #baseline or 0,previous and #previous.rows or 0),
         due=t+ITEM_JOURNAL_INTERVAL,expires=t+ITEM_JOURNAL_SECONDS}
 end
 function A:tickItemJournal(t)
@@ -572,7 +667,7 @@ function A:bankOpened(via)
     if LiLiBanque.UI then LiLiBanque.UI.attach() end
     if self.bankOpen then return end
     self.bankOpen=true; self.openedVia=via; self.reported=false; self.pending=false; self.nextBank=0
-    self.stockReported={}; self.stockManual=nil
+    self.stockReported={}; self.stockManual=nil; self.moneyUnconfirmed=nil
     if not self.db then self:init() end
     if not self:active() then self.reported=true; printFR(self:inactiveReason()); self:updateUI(); return end
     self:recordMoney(); self:request(); self:startStock(); self:updateUI()
@@ -580,12 +675,15 @@ end
 function A:bankClosed()
     if not self.bankOpen then return end
     self.itemLogRead=nil
-    if self.pending then self.pending=false; self.status='Banque fermée avant la réponse du journal' end
+    if self.pending then
+        if self.unchangedMoney then self:finishUnchanged()
+        else self.pending=false; self.status='Banque fermée avant la réponse du journal' end
+    end
     if self.stockScan then
         local detail=self.stockScan.pendingReason
         self:finishStock('banque fermée avant la fin du relevé'..(detail and ' — '..detail or ' ; relevé précédent conservé'))
     end
-    self.stockDue=nil; self.stockRefresh=nil; self.stockTab=nil; self.stockNextQuery=nil
+    self.stockDue=nil; self.stockRefresh=nil; self.stockTab=nil; self.stockNextQuery=nil; self.stockObserved=nil
     self.bankOpen=false; self:updateUI()
 end
 function A:scanNow()
@@ -613,8 +711,11 @@ function A:tick()
     if self.bankOpen then
         self:tickStock(t)
         if self.pending then
-            if self.emptyAt and t-self.emptyAt>=3 then self:finishEmpty()
-            elseif t-(self.requestedAt or t)>=10 then self:finish(false,'journal non reçu après 10 s (droits ou serveur)')
+            if self.emptyAt and not self.journal.moneyRows and t-self.emptyAt>=3 then self:finishEmpty()
+            elseif t-(self.requestedAt or t)>=10 then
+                if self.unchangedMoney then self:finishUnchanged()
+                elseif self.emptyAt then self:finishEmpty()
+                else self:finish(false,'journal non reçu après 10 s (droits ou serveur)') end
             elseif t>=self.nextQuery then self:startBankRequest() end
         elseif t>=self.nextBank then self:startBankRequest() end
     end
@@ -665,7 +766,7 @@ function A:diagLines()
         local members=0; for _ in pairs(self.db.roster and self.db.roster.members or {}) do members=members+1 end
         out[#out+1]='Données : '..#ids..' lignes d’or, '..#self.db.gaps..' trous, roster '..members..' membres'
     end
-    local shared=self.db and self.state and C.bankScanTime(self.db,self.state,now())
+    local shared=self.db and self.journal and C.bankScanTime(self.db,self.journal,now())
     out[#out+1]='Dernier journal connu (officiers) : '..(shared and (safe(date,'%d/%m %H:%M',shared) or '?') or 'inconnu')
         ..' ; rappel '..(self.state and self.state.reminderEnabled==false and 'désactivé' or 'activé')
     out[#out+1]='Dernier trou : '..(self:gapText() or 'aucun')
@@ -699,13 +800,14 @@ function A:command(text)
     elseif raw=='reset CONFIRMER' then
         if self.confirmUntil and clock()<=self.confirmUntil then
             local st=uiState()
-            LiLiBanqueDB=nil; LiLiBanqueState={ui=st.ui,reminderEnabled=st.reminderEnabled,lastReminderAt=st.lastReminderAt,
+            LiLiBanqueDB=nil; LiLiBanqueJournal={skipLegacy=true}
+            LiLiBanqueState={ui=st.ui,reminderEnabled=st.reminderEnabled,lastReminderAt=st.lastReminderAt,
                 updateNoticeEnabled=st.updateNoticeEnabled,lastUpdateNotice=st.lastUpdateNotice}
-            self.db=nil; self.state=nil; self.sync=nil; self.confirmUntil=nil; self.last=nil
+            self.db=nil; self.state=nil; self.journal=nil; self.sync=nil; self.confirmUntil=nil; self.last=nil
             self.stockScan=nil; self.stockDue=nil; self.stockRefresh=nil; self.stockStatus=nil; self.stockManual=nil
-            self.stockTab=nil; self.stockNextQuery=nil
+            self.stockTab=nil; self.stockNextQuery=nil; self.stockObserved=nil
             self.stockBought=nil; self.stockVisible=nil; self.stockMeta=nil
-            self.itemLogRead=nil
+            self.itemLogRead=nil; self.unchangedMoney=nil; self.moneyUnconfirmed=nil
             self:init(); printFR('données locales réinitialisées. Les autres officiers pourront les resynchroniser.')
         else printFR('confirmation expirée : /lili reset') end
     else

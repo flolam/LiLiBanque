@@ -10,7 +10,7 @@ local NOW,CHAT
 local TEST_GUILD='Guilde expérimentale fictive'
 local SIDE -- calls that would act on the real guild bank
 local function load()
-    NOW=200000; CHAT={}; LiLiBanqueDB=nil; LiLiBanqueState=nil
+    NOW=200000; CHAT={}; LiLiBanqueDB=nil; LiLiBanqueState=nil; LiLiBanqueJournal=nil
     MOCK.install()
     SOUNDKIT={IG_MAINMENU_OPTION_CHECKBOX_ON=856}; PlaySound=function() end
     C_ChatInfo={RegisterAddonMessagePrefix=function() return 0 end,SendAddonMessage=function() return 0 end,InChatMessagingLockdown=function() return false end,AreOutgoingAddonChatMessagesRestricted=function() return false end}
@@ -288,7 +288,7 @@ test('stock P2P : tous les onglets accessibles, affichage et export à la récep
     eq(A.db.stock[2].slots[8].count,9); eq(A.db.stock[2].slots[3],nil)
     eq(panel.slots[8].count.text,'9'); has(panel.detail.text,'Officier Fictif')
     eq(api.Export.payload(A.db).stock[2].slots[8].count,9)
-    eq(A.state.bankScanAt,nil)
+    eq(A.journal.bankScanAt,nil)
 
     -- Once native access is confirmed, every bought tab (not just the first) is relayed.
     MOCK.tabs[3].viewable=true; A.sync:stockUpdated(3)
@@ -459,6 +459,21 @@ test('objets : sous-vue passive, âge natif, pagination et droits revérifiés s
     eq(#SIDE,0); eq(MOCK.currentTab,1)
 end)
 
+test('objets : la fenêtre native déjà reçue au clic actualise /lili',function()
+    local A,fire=load(); local cache,open,tick,reading=nativeJournal(A,fire)
+    open(1); cache[1]={n=1,movement('deposit','Aulne Fictif',1)}; tick()
+    local first=assert(reading(1)); eq(#first.rows,1)
+    cache[1]={n=2,movement('deposit','Brume Fictive',2),cache[1][1]}
+    open(1); tick()
+    local latest=assert(reading(1)); eq(#latest.rows,2); assert(latest.observedAt>first.observedAt)
+    local UI,panel=coffre(); panel.itemToggle:Click(); has(frameText(),'Brume Fictive')
+    open(1); tick(); eq(reading(1),latest) -- no timestamp bump for the same window
+    local newer={n=2,movement('deposit','Sureau Fictif',3),cache[1][1]}
+    local older=cache[1]; cache[1]=newer; open(1); tick()
+    local rolled=assert(reading(1)); eq(rolled.rows[1].actor,'Sureau Fictif')
+    cache[1]=older; open(1); tick(); eq(reading(1),rolled) -- a return to the old cache is not an advance
+end)
+
 test('objets : cache froid, partiel ou ancien et événement d’or ne remplacent pas la fenêtre précédente',function()
     local A,fire=load(); local cache,open,tick,reading=nativeJournal(A,fire)
     open(1); cache[1]={n=1,movement('deposit','Unique Sureau',7)}; tick()
@@ -548,6 +563,80 @@ test('P2P : retrait du droit pendant la réception et nom du vrai onglet contrô
     eq(count('SS'),2); eq(A.db.stock[1],nil); eq(A.stockPeerUpdates,nil); eq(#MOCK.queries,0)
 end)
 
+test('P2P : conflit à la même seconde, seul un nouveau relevé natif confirmé peut trancher',function()
+    local A,fire=load(); guildBank(A)
+    GuildBankFrame=MOCK.loadGuildBank(); GuildBankFrame:Show(); GuildBankFrame.Tabs[1]:Click()
+    local db,peer,run,count=connect(A,fire)
+    local before=A.db.stock[1]
+    for slot,row in pairs(before.slots) do MOCK.tabs[1].slots[slot]=LiLiBanque.Core.copy(row) end
+    fire('GUILDBANKFRAME_OPENED'); run(1)
+    fire('GUILDBANKBAGSLOTS_CHANGED'); run(1)
+    eq(#MOCK.queries,1); eq(A.db.stock[1],before)
+    local after=LiLiBanque.Core.copy(before)
+    after.slots=LiLiBanque.Core.copy(before.slots); after.slots[1]=LiLiBanque.Core.copy(before.slots[1])
+    after.scannedBy=peer.name; after.slots[1].count=21
+    db.stock[1]=after; A.sync:stockUpdated(1); peer:stockUpdated(1)
+    run(35,function() return #MOCK.queries==2 end)
+    eq(#MOCK.queries,2); eq(MOCK.queries[2].tab,1)
+    eq(A.db.stock[1],before); eq(db.stock[1],after); eq(count('SS'),0)
+    -- An unindexed signal with unchanged cache does not confirm a capture.
+    fire('GUILDBANKBAGSLOTS_CHANGED'); run(1); eq(A.db.stock[1],before)
+    MOCK.tabs[1].slots[1].count=22
+    fire('GUILDBANKBAGSLOTS_CHANGED'); run(1)
+    eq(A.db.stock[1].slots[1].count,22)
+    assert(A.db.stock[1].scannedAt>before.scannedAt)
+    run(35,function() return db.stock[1]~=after end)
+    eq(db.stock[1].scannedAt,A.db.stock[1].scannedAt); eq(db.stock[1].slots[1].count,22)
+    eq(#MOCK.queries,2); eq(#SIDE,0)
+end)
+
+test('P2P : conflit à la même seconde sans autorisation native ne déclenche aucun relevé',function()
+    for _,mode in ipairs({'closed','log','other','denied','revoked'}) do
+        local A,fire=load(); guildBank(A)
+        GuildBankFrame=MOCK.loadGuildBank(); GuildBankFrame:Show(); GuildBankFrame.Tabs[1]:Click()
+        local db,peer,run=connect(A,fire)
+        local before=A.db.stock[1]
+        for slot,row in pairs(before.slots) do MOCK.tabs[1].slots[slot]=LiLiBanque.Core.copy(row) end
+        if mode~='closed' then
+            if mode=='other' then MOCK.currentTab=2 end
+            fire('GUILDBANKFRAME_OPENED'); run(12)
+        end
+        if mode=='log' then GuildBankFrame.Tabs[2]:Click() end
+        if mode=='denied' then MOCK.tabs[1].viewable=false end
+        local queries=#MOCK.queries
+        local after=LiLiBanque.Core.copy(before)
+        after.slots=LiLiBanque.Core.copy(before.slots); after.slots[1]=LiLiBanque.Core.copy(before.slots[1])
+        after.scannedBy=peer.name; after.slots[1].count=21
+        db.stock[1]=after; A.sync:stockUpdated(1); peer:stockUpdated(1)
+        if mode=='revoked' then
+            run(35,function() return A.stockScan~=nil end)
+            assert(A.stockScan,'expected a scheduled conflict scan before the permission change')
+            MOCK.tabs[1].viewable=false
+        end
+        run(250)
+        eq(#MOCK.queries,queries); eq(A.db.stock[1],before); eq(db.stock[1],after); eq(#SIDE,0)
+    end
+end)
+
+test('P2P : conflit à la même seconde, des signaux sans preuve ne prolongent pas le relevé',function()
+    local A,fire=load(); guildBank(A)
+    GuildBankFrame=MOCK.loadGuildBank(); GuildBankFrame:Show(); GuildBankFrame.Tabs[1]:Click()
+    local db,peer,run=connect(A,fire)
+    local before=A.db.stock[1]
+    MOCK.tabs[1].slots=before.slots
+    fire('GUILDBANKFRAME_OPENED'); run(12)
+    local after={name=before.name,icon=before.icon,scannedAt=before.scannedAt,scannedBy=peer.name,slots={}}
+    db.stock[1]=after; A.sync:stockUpdated(1); peer:stockUpdated(1)
+    run(35,function() return #MOCK.queries==2 end)
+    eq(#MOCK.queries,2)
+    for _=1,26 do
+        if not A.stockScan then break end
+        fire('GUILDBANKBAGSLOTS_CHANGED'); run(0.5)
+    end
+    eq(A.stockScan,nil); eq(A.db.stock[1],before); eq(db.stock[1],after)
+    run(250); eq(#MOCK.queries,2)
+end)
+
 test('relevé : total visible, confirmation par ouverture ou Relever, pas par mouvement',function()
     local A,fire=load()
     local function slot(n) return item(2318,'Étoffe fictive',n) end
@@ -605,8 +694,8 @@ test('premier relevé vide : un faux signal ne remplace pas le plein du pair, de
     run(25); eq(db.stock[2].scannedAt,A.db.stock[2].scannedAt); eq(next(db.stock[2].slots),nil)
     eq(count('SH'),1); eq(count('SR'),1); eq(count('SS'),1); eq(count('SD'),0)
     local at=A.db.stock[2].scannedAt
-    A:scanNow(); run(1); answer() -- already confirmed empty can refresh once
-    assert(A.db.stock[2].scannedAt>at); eq(#MOCK.queries,5)
+    A:scanNow(); run(1); answer() -- the same empty cache does not advance freshness
+    eq(A.db.stock[2].scannedAt,at); eq(#MOCK.queries,5)
     for i,q in ipairs(MOCK.queries) do
         eq(q.tab,2); if i>1 then assert(q.at-MOCK.queries[i-1].at>=1) end
     end
@@ -614,10 +703,13 @@ test('premier relevé vide : un faux signal ne remplace pas le plein du pair, de
 end)
 
 for _,t in ipairs(tests) do
-    local ok,e=pcall(t[2])
-    local A=LiLiBanque and LiLiBanque.Addon
-    if ok and A and A.lastError then ok,e=false,'erreur capturée inattendue : '..A.lastError.msg end
-    if not ok then error('FAIL coffre '..t[1]..': '..tostring(e)) end
-    passed=passed+1; print('ok - coffre - '..t[1])
+    if not TEST_FILTER or t[1]:find(TEST_FILTER,1,true) then
+        local ok,e=pcall(t[2])
+        local A=LiLiBanque and LiLiBanque.Addon
+        if ok and A and A.lastError then ok,e=false,'erreur capturée inattendue : '..A.lastError.msg end
+        if not ok then error('FAIL coffre '..t[1]..': '..tostring(e)) end
+        passed=passed+1; print('ok - coffre - '..t[1])
+    end
 end
+assert(passed>0,'No tests selected')
 print('PASS '..passed..' coffre tests')

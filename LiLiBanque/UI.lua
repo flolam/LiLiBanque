@@ -154,8 +154,12 @@ function bank.lastScanText()
     local last=A.last
     if not A:active() then return ORANGE..A:inactiveReason()..'|r' end
     if A.pending then return 'relevé en cours…' end
-    local shared=A.db and A.state and LiLiBanque.Core.bankScanTime(A.db,A.state,A.now())
+    local shared=A.db and A.journal and LiLiBanque.Core.bankScanTime(A.db,A.journal,A.now())
     local function lines(n) return n..(n<2 and ' nouvelle ligne' or ' nouvelles lignes') end
+    if A.moneyUnconfirmed then
+        return (shared and UI.when(shared)..GREY..' · dernier relevé confirmé|r\n' or '')
+            ..GREY..'cache inchangé · nouveau relevé non confirmé|r'
+    end
     -- Line 1: when (local time + age). Line 2: who, and what that reading brought.
     if shared and (not last or shared>last.at) then
         return UI.when(shared)..GREY..' · '..UI.ago(A.now()-shared)..'|r\n'
@@ -172,7 +176,7 @@ function bank.refresh(panel)
     v.stock:SetText(GREY..'Coffre :|r '..A:stockText():gsub('^Coffre : ',''))
     local money=db and db.bankMoney[#db.bankMoney]
     -- The balance date is only repeated when it is older than the reading shown just above.
-    local scanAt=math.max(A.last and A.last.at or 0,db and A.state and LiLiBanque.Core.bankScanTime(db,A.state,A.now()) or 0)
+    local scanAt=math.max(A.last and A.last.at or 0,db and A.journal and LiLiBanque.Core.bankScanTime(db,A.journal,A.now()) or 0)
     local stale=money and money.at<scanAt-60
     v.money:SetText(GREY..'Solde :|r '..(money and A.money(money.copper)..(stale and GREY..' le '..UI.when(money.at)..'|r' or '') or GREY..'pas encore relevé|r'))
     local sync=A.sync

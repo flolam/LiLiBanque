@@ -3,6 +3,7 @@
 package-as: LiLiBanque
 move-folders:
   LiLiBanque/LiLiBanque: LiLiBanque
+  LiLiBanque/LiLiBanqueJournal: LiLiBanqueJournal
 ignore:
   - .github
   - .gitignore

@@ -1,0 +1,2 @@
+-- This module owns the account SavedVariables file. The main addon reads it
+-- at PLAYER_LOGIN, after the client has loaded the required module's data.

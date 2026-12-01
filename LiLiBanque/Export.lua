@@ -190,21 +190,31 @@ function E.payload(db)
         schema = db.schema, addonVersion = db.addonVersion, guild = db.guild,
         scannedBy = db.scannedBy or {}, ledger = db.ledger or {}, events = db.events or {},
         roster = db.roster or {scannedAt = 0, members = {}}, bankMoney = money, gaps = db.gaps or {},
-        stock = db.stock or {},
+        stock = db.stock or {}, ledgerEvidence = db.ledgerEvidence,
     }
 end
 
-function E.build(db)
-    local json = E.json(E.payload(db))
+local function buildPayload(payload)
+    local json = E.json(payload)
     return E.PREFIX .. E.base64(json) .. '!' .. E.crc32(json), json
 end
+
+function E.build(db) return buildPayload(E.payload(db)) end
 
 -- Frame-sliced job: call job:step() once per frame until it returns true.
 function E.job(db)
     local job = {done = false}
     local co = coroutine.create(function()
+        -- Copy mutable containers before encoding can yield. Row values are
+        -- replaced as a unit by scans and sync, as are the roster and proof map.
+        -- In particular, a proof cannot outlive its anchor within this export.
+        local payload = E.payload(db)
+        for _,k in ipairs({'scannedBy','ledger','events','gaps','stock'}) do
+            local snapshot={}; for key,value in pairs(payload[k]) do snapshot[key]=value end
+            payload[k]=snapshot
+        end
         budget = E.STEP
-        return E.build(db)
+        return buildPayload(payload)
     end)
     function job:step()
         if self.done then return true end

@@ -307,6 +307,27 @@ test('a dropped data fragment keeps previous stock until a later periodic retry'
     same(b.db.stock[1],a.db.stock[1]); eq(#b.notes,1)
 end)
 
+test('same-second divergent contents request a native rescan, without replacing either snapshot',function()
+    local conflicts={}
+    local net,a,b=network({{canRead=yes,canShare=yes,onConflict=function(tab,at)
+        conflicts[#conflicts+1]={tab,at}
+    end},{canRead=yes,canShare=yes}},nil,2)
+    local at=net.wall
+    local before=snapshot(at)
+    local after=snapshot(at,nil,{[98]=item()})
+    a.db.stock[1]=before; b.db.stock[1]=after
+    a.db.stock[2]=snapshot(at,nil,{[98]=item()})
+    b.db.stock[2]=snapshot(at,nil,{[98]=item()}); b.db.stock[2].scannedBy=b.name
+    net:run(260)
+    same(conflicts,{{1,at}})
+    eq(a.db.stock[1],before); eq(b.db.stock[1],after)
+    eq(#a.notes,0); eq(#b.notes,0)
+    net.wall=at+261 -- the native path supplies the later, actually observed snapshot
+    a.db.stock[1]=snapshot(net.wall,nil,{[98]=item()}); a.sync:stockUpdated(1)
+    assert(net:run(40,function() return b.db.stock[1].scannedAt==net.wall end))
+    same(a.db.stock[1],b.db.stock[1])
+end)
+
 local function deposit(name,ts)
     return {kind='deposit',name=name,copper=40000,ts=ts,tsPrecision=3600}
 end

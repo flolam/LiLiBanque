@@ -6,7 +6,7 @@ Addon WoW Forever pour les officiers de La Bande à Li Li. À l'ouverture de la 
 
 Dans WowUp, client `_forever_` : *Get Addons → Install from URL* avec l'adresse de ce dépôt.
 
-Ou à la main : extraire le zip de la dernière release dans `_forever_\Interface\AddOns`.
+Ou à la main : extraire les deux dossiers `LiLiBanque` et `LiLiBanqueJournal` du ZIP dans `_forever_\Interface\AddOns`.
 
 ## Commandes
 

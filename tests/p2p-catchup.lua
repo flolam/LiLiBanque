@@ -10,9 +10,10 @@ local function network()
     local api=LiLiBanque
     local net={now=0,wall=2000000000,peers={},messages={},tx={}}
     local inspect=api.Wire.receiver()
-    for i,name in ipairs({'Orin Fictif','Velka Fictive'}) do
+    function net:join(i,name,db,characterState,journal)
         local peer={name=name,core=api.Core,guild='Guilde de test'}; net.peers[i]=peer
-        peer.db,peer.state=api.Core.init(nil,nil,peer.guild)
+        peer.db,peer.characterState=api.Core.init(db,characterState,peer.guild)
+        peer.state=api.Core.accountJournal(peer.db,journal,peer.characterState,name,net.wall)
         peer.sync=api.Sync.new(peer.db,peer.state,name,peer.guild,function(msg)
             assert(#msg<255)
             if peer.lastSend then assert(net.now-peer.lastSend>=0.34999,'cadence dépassée') end
@@ -29,7 +30,9 @@ local function network()
             end
             return 0
         end,function() return net.now end,function() return net.wall end)
+        return peer
     end
+    net:join(1,'Orin Fictif'); net:join(2,'Velka Fictive')
     function net:step()
         self.now=self.now+0.36
         for _,p in ipairs(self.peers) do if not p.offline then p.sync:tick(self.now,p.locked) end end
@@ -58,6 +61,32 @@ end
 local function deposit(name,ts,copper)
     return {kind='deposit',name=name,ts=ts,tsPrecision=3600,copper=copper or 40000}
 end
+
+test('statut: le retour sur le main ne déclare pas égal un pair encore en retard',function()
+    for _,altName in ipairs({'Arin Fictif','Zorin Fictif'}) do
+        local net,main,peer=network()
+        local old=deposit('Ancien déposant',net.wall-10800)
+        local recent=deposit('Déposant récent',net.wall-3600,100000)
+        net:scan(1,{old},net.wall-100)
+        assert(net:untilAt(20,function() return count(peer.db.ledger)==1 end))
+        local alt=net:join(1,altName,main.db,nil,main.state)
+        net:scan(1,{old,recent},net.wall-50)
+        eq(count(alt.db.ledger),2)
+        local returned=net:join(1,main.name,alt.db,main.characterState,alt.state)
+        returned.sync:hello()
+        peer.sync:hello()
+        for _=1,130 do
+            if count(peer.db.ledger)<2 then
+                assert(returned.sync:status().state~='matched' and peer.sync:status().state~='matched','même journal annoncé avant la réception')
+            end
+            net:step()
+        end
+        eq(count(returned.db.ledger),2); eq(count(peer.db.ledger),2)
+        local added,gap=net:scan(1,{old,recent},net.wall)
+        eq(added,0); eq(not not gap,false)
+        assert(net:untilAt(60,function() return returned.sync:status().state=='matched' and peer.sync:status().state=='matched' end))
+    end
+end)
 local function recentFirst(net,history)
     local newest=deposit(string.rep('É',55)..' Récent',net.wall-8000)
     local twin=deposit('Don identique',net.wall-12500)

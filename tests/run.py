@@ -51,13 +51,16 @@ def to_py(value, key=None):
 def expected_payload(db):
     full = to_py(db)
     assert isinstance(full, dict)
-    return {
+    payload = {
         'schema': full['schema'], 'addonVersion': full['addonVersion'], 'guild': full['guild'],
         'scannedBy': full.get('scannedBy', {}), 'ledger': full.get('ledger', {}), 'events': full.get('events', {}),
         'roster': full.get('roster', {'scannedAt': 0, 'members': {}}),
         'bankMoney': full.get('bankMoney', [])[-30:], 'gaps': full.get('gaps', []),
         'stock': full.get('stock', {}),
     }
+    if 'ledgerEvidence' in full:
+        payload['ledgerEvidence'] = full['ledgerEvidence']
+    return payload
 
 
 def py_check(export, db):
@@ -99,5 +102,9 @@ if legacy_root := os.environ.get('OFFICER_LEGACY_ROOT'):
     }.items():
         assert hashlib.sha256((legacy / 'LiLiBanque' / f'{module}.lua').read_bytes()).hexdigest() == digest, f'v1.4.1 fixture differs: {module}'
     g[b'OFFICER_LEGACY_ROOT'] = str(legacy).encode()
-for suite in ('p2p-catchup.lua', 'stock-p2p.lua', 'test.lua', 'ui-redesign.lua', 'coffre.lua'):
+if test_filter := os.environ.get('LILI_TEST_FILTER'):
+    g[b'TEST_FILTER'] = test_filter.encode()
+if suite_override := os.environ.get('LILI_TEST_SUITE', 'test.lua' if test_filter else ''):
+    assert suite_override in ('test.lua', 'coffre.lua')
+for suite in ((suite_override,) if suite_override else ('p2p-catchup.lua', 'stock-p2p.lua', 'test.lua', 'ui-redesign.lua', 'coffre.lua')):
     lua.execute((ROOT / 'tests' / suite).read_bytes())

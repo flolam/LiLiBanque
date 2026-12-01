@@ -69,10 +69,12 @@ local function allow(policy,key,tab,snapshot)
 end
 -- SH advertises tab/time; SR requests it. SS declares a generation and the
 -- exact number of occupied slots (zero = confirmed empty); SD carries ordered
--- batches referring to that generation. No partial generation reaches db.stock.
+-- batches referring to that generation. SC compares equal-time offers without
+-- changing any of those legacy packets or transferring either snapshot.
 local function stockTransport(self,wallTime,policy,stockId)
     policy=type(policy)=='table' and policy or {}
     local announce,want,serve,receiving,recent={},{},{},{},{}
+    local comparisons,notified={},{}
     local out,nextAt,lastTab=nil,0,0
     local function current(tab)
         return type(self.db.stock)=='table' and self.db.stock[tab] or nil
@@ -106,12 +108,27 @@ local function stockTransport(self,wallTime,policy,stockId)
         self.db.stock[tab]=s
         if type(policy.onReceived)=='function' then pcall(policy.onReceived,tab,s,sender) end
     end
+    local fingerprint
     local function receive(op,f,sender,peerName,now,bytes)
         if bytes>STOCK_BATCH then return end
         local tab,at=decimal(f[5],1,STOCK_TABS),decimal(f[6],1,4102444800)
         if not tab or not at or not C.validScanAt(at,wallTime()) then return end
-        if op=='SH' and #f==6 and f[3]=='' and type(policy.canRead)=='function' and newer(tab,at) then
-            if not want[tab] or at>=want[tab].at then want[tab]={at=at,peerName=peerName} end
+        if op=='SH' and #f==6 and f[3]=='' and type(policy.canRead)=='function' then
+            local s=current(tab)
+            if newer(tab,at) then
+                if not want[tab] or at>=want[tab].at then want[tab]={at=at,peerName=peerName} end
+            elseif type(s)=='table' and s.scannedAt==at and share(tab,s) then
+                comparisons[tab]=s
+            end
+        elseif op=='SC' and #f==7 and f[3]=='' and type(policy.onConflict)=='function' then
+            local s=current(tab); local remote=f[7]
+            if type(s)~='table' or s.scannedAt~=at or notified[tab]==s or #remote>10
+                or not remote:match('^1:[0-9a-f]+$') or not allow(policy,'canRead',tab,s) then return end
+            local own=fingerprint(tab,s)
+            if own and own~=remote then
+                notified[tab]=s
+                pcall(policy.onConflict,tab,at)
+            end
         elseif op=='SR' and #f==6 and f[3]==self.name then
             local s=current(tab)
             if share(tab,s) and at<=s.scannedAt and not (out and out.tab==tab and out.s.scannedAt>=at)
@@ -167,6 +184,12 @@ local function stockTransport(self,wallTime,policy,stockId)
             local row=s.slots[slot]; rows[i]=table.concat({slot,row.item:gsub(':','.'),row.count,row.quality,row.name},'|')
         end
         return rows
+    end
+    fingerprint=function(tab,s)
+        local rows=publishable(tab,s); if not rows then return end
+        rows[#rows+1]=s.name; rows[#rows+1]=s.icon
+        -- Author and timestamp are not content; a digest never authorizes an overwrite.
+        return (W.digest({[W.pack(rows)]=true}))
     end
     local function sendStock(op,target,values,guard)
         return self:packet(op,target,'stock',values,guard,STOCK_BATCH)
@@ -243,6 +266,13 @@ local function stockTransport(self,wallTime,policy,stockId)
                     return current(tab)==s and share(tab,s)
                 end)) then return true end
             end
+        end
+        for tab=1,STOCK_TABS do
+            local s=comparisons[tab]; comparisons[tab]=nil
+            local digest=s and current(tab)==s and fingerprint(tab,s)
+            if digest and sent(sendStock('SC','',{tab,s.scannedAt,digest},function()
+                return current(tab)==s and share(tab,s)
+            end)) then return true end
         end
     end
     return advertised,receive,work
