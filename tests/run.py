@@ -28,8 +28,10 @@ assert hashlib.sha256((ROOT / 'tests/compat/core-1.2.0.lua').read_bytes()).hexdi
 # encoding=None: Lua strings stay bytes, so invalid UTF-8 in test data reaches Python intact.
 runtime: Any = LuaRuntime  # stubs do not describe byte mode
 lua = runtime(unpack_returned_tuples=True, encoding=None)
+assert lua.eval(b'_VERSION') == b'Lua 5.1'
 lua_type = lua.eval(b'type')
 ARRAYS = {'bankMoney', 'gaps'}
+INDEX_MAPS = {'stock', 'slots', 'itemJournal'}
 
 
 def to_py(value, key=None):
@@ -39,7 +41,7 @@ def to_py(value, key=None):
         return value
     items = list(value.items())
     keys = [k for k, _ in items]
-    if key in ARRAYS or (key not in {'stock', 'slots'} and keys and all(isinstance(k, int) for k in keys) and sorted(keys) == list(range(1, len(keys) + 1))):
+    if key in ARRAYS or (key not in INDEX_MAPS and keys and all(isinstance(k, int) for k in keys) and sorted(keys) == list(range(1, len(keys) + 1))):
         return [to_py(value[i]) for i in range(1, len(keys) + 1)]
     out = {}
     for k, v in items:
@@ -58,8 +60,9 @@ def expected_payload(db):
         'bankMoney': full.get('bankMoney', [])[-30:], 'gaps': full.get('gaps', []),
         'stock': full.get('stock', {}),
     }
-    if 'ledgerEvidence' in full:
-        payload['ledgerEvidence'] = full['ledgerEvidence']
+    for key in ('ledgerEvidence', 'itemJournal'):
+        if key in full:
+            payload[key] = full[key]
     return payload
 
 

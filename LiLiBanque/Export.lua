@@ -135,7 +135,7 @@ local ARRAYS = {bankMoney = true, gaps = true}
 local encode
 local function isArray(t, key)
     -- Stable maps even for {1=...}, {1=...,2=...} and an empty bank tab.
-    if key=='stock' or key=='slots' then return false end
+    if key=='stock' or key=='slots' or key=='itemJournal' then return false end
     local count,max=0,0
     for k in pairs(t) do
         if type(k)~='number' or k<1 or k~=floor(k) then return false end
@@ -190,7 +190,7 @@ function E.payload(db)
         schema = db.schema, addonVersion = db.addonVersion, guild = db.guild,
         scannedBy = db.scannedBy or {}, ledger = db.ledger or {}, events = db.events or {},
         roster = db.roster or {scannedAt = 0, members = {}}, bankMoney = money, gaps = db.gaps or {},
-        stock = db.stock or {}, ledgerEvidence = db.ledgerEvidence,
+        stock = db.stock or {}, ledgerEvidence = db.ledgerEvidence, itemJournal = db.itemJournal,
     }
 end
 
@@ -209,9 +209,11 @@ function E.job(db)
         -- replaced as a unit by scans and sync, as are the roster and proof map.
         -- In particular, a proof cannot outlive its anchor within this export.
         local payload = E.payload(db)
-        for _,k in ipairs({'scannedBy','ledger','events','gaps','stock'}) do
-            local snapshot={}; for key,value in pairs(payload[k]) do snapshot[key]=value end
-            payload[k]=snapshot
+        for _,k in ipairs({'scannedBy','ledger','events','gaps','stock','itemJournal'}) do
+            if type(payload[k])=='table' then
+                local snapshot={}; for key,value in pairs(payload[k]) do snapshot[key]=value end
+                payload[k]=snapshot
+            end
         end
         budget = E.STEP
         return buildPayload(payload)

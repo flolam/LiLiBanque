@@ -367,6 +367,156 @@ local function movement(kind,name,count,src,dst)
     return {kind,name,leather,count,src,dst,0,0,0,2}
 end
 
+test('journal web : une fenêtre héritée identique exige une nouvelle lecture native confirmée',function()
+    local A,fire=load()
+    local old={guild=A.guild,character=A.name,name='Le Bazar',observedAt=NOW-18000,rows={
+        {kind='deposit',actor='Aulne Fictif',item='item:2318::::::::60:::::::::',label='Étoffe fictive',
+            count=7,destination=1,years=0,months=0,days=0,hours=2},
+    }}
+    local oldDB=LiLiBanqueDB; oldDB.addonVersion='1.4.4'
+    LiLiBanqueState={itemJournal={[1]=old}}; fire('PLAYER_LOGIN')
+    local cache,open,tick,reading=nativeJournal(A,fire)
+    eq(LiLiBanqueDB,oldDB); eq(reading(1),old); eq(oldDB.itemJournal,nil)
+    hasnt(LiLiBanque.Export.json(LiLiBanque.Export.payload(oldDB)),'itemJournal')
+    cache[1]={n=1,movement('deposit','Aulne Fictif',7)}; cache[1][1][10]=7
+    local started=math.floor(NOW)
+    open(1); eq(oldDB.itemJournal,nil)
+    NOW=NOW+0.7; A:tick(); eq(oldDB.itemJournal,nil,'une seule lecture ne confirme pas la fenêtre')
+    tick()
+    local snap=assert(oldDB.itemJournal and oldDB.itemJournal[1],'la fenêtre héritée relue doit amorcer l’export')
+    assert(snap.observedAt>started and snap.observedAt<=math.floor(NOW)); eq(snap.name,old.name)
+    eq(#snap.rows,1); eq(snap.rows[1].actor,'Aulne Fictif'); eq(snap.rows[1].hours,7)
+    eq(snap.rows[1].destination,nil); eq(snap.guild,nil); eq(snap.character,nil)
+    eq(reading(1),old); eq(old.rows[1].hours,2)
+    NOW=NOW+31; open(1); tick(); eq(oldDB.itemJournal[1],snap,'pas de nouvelle date pour la même fenêtre web')
+end)
+
+test('journal web : le collage asynchrone fige les onglets et leurs lignes au premier pas',function()
+    local A,fire=load(); local cache,open,tick=nativeJournal(A,fire)
+    local E=LiLiBanque.Export
+    open(2); cache[2]={n=1,movement('withdraw','Témoin Onglet Deux',4)}; tick()
+    local journal=assert(A.db.itemJournal)
+    eq(journal[1],nil); eq(journal[2].name,'Potions')
+    local before=LiLiBanque.Core.copy(A.db); before.itemJournal=LiLiBanque.Core.copy(journal)
+    eq(PY_CHECK(E.build(A.db),before),'ok')
+
+    local UI=coffre(); UI.exportButton:Click(); E.STEP=80
+    assert(not UI.job:step(),'le collage doit céder pendant la sérialisation')
+    cache[2]={n=2,movement('deposit','Témoin Nouveau',8),cache[2][1]}
+    open(2); tick(); assert(journal[2]~=before.itemJournal[2])
+    cache[1]={n=1,movement('deposit','Témoin Onglet Un',1)}; open(1); tick()
+    assert(journal[1]); eq(journal[1].name,'Le Bazar'); eq(journal[2].rows[2].count,4)
+    for _=1,200 do UI.stepExport(); if not UI.job then break end end
+    assert(not UI.job,'le collage doit se terminer'); eq(PY_CHECK(UI.exportPanel.box.text,before),'ok')
+    assert(UI.exportPanel.box.highlighted and UI.exportPanel.box.focus)
+    local text=E.build(A.db); eq(PY_CHECK(text,A.db),'ok'); assert(text~=UI.exportPanel.box.text)
+end)
+
+test('journal web : borne l’export sans tronquer le journal local',function()
+    local A,fire=load(); local cache,open,tick,reading=nativeJournal(A,fire)
+    cache[1]={n=102,movement('move','Déplacement Interne',2,1,2)}
+    for i=1,101 do cache[1][i+1]=movement('deposit','Aulne Fictif',i) end
+    open(1); tick()
+    eq(#assert(reading(1),'la fenêtre native doit rester visible').rows,102)
+    local rows=A.db.itemJournal[1].rows
+    eq(#rows,100); eq(rows[1].count,1); eq(rows[100].count,100)
+end)
+
+test('journal web : le journal visible sans nouveau clic ne lance ni requête ni lecture objet',function()
+    local A,fire=load(); local cache,open,tick,_,lookups,requests=nativeJournal(A,fire)
+    open(1); tick(); assert(not A.db.itemJournal)
+    NOW=NOW+9; A:tick() -- the unconfirmed cold read expires, log remains on screen
+    local observed=#lookups
+    cache[1]={n=1,movement('deposit','Sans Nouveau Clic',5)}
+    fire('GUILDBANKLOG_UPDATE'); fire('GUILDBANKBAGSLOTS_CHANGED'); tick()
+    eq(#lookups,observed); eq(A.db.itemJournal,nil)
+    open(1); tick(); local snap=assert(A.db.itemJournal[1]); observed=#lookups
+    table.insert(cache[1],1,movement('withdraw','Après Confirmation',12)); cache[1].n=2
+    NOW=NOW+35; fire('GUILDBANKLOG_UPDATE'); tick()
+    eq(#lookups,observed); eq(A.db.itemJournal[1],snap)
+    local objects=0
+    for _,tab in ipairs(requests) do if tab~=9 then eq(tab,1); objects=objects+1 end end
+    eq(objects,2,'les deux clics natifs sont les seules requêtes objet'); eq(#SIDE,0)
+end)
+
+test('journal web : annule la lecture si les droits disparaissent entre les deux échantillons',function()
+    local A,fire=load(); local cache,open,tick,reading=nativeJournal(A,fire)
+    cache[2]={n=1,movement('withdraw','Retrait Protégé',6)}
+    open(2); NOW=NOW+0.7; A:tick(); eq(A.db.itemJournal,nil)
+    MOCK.tabs[2].viewable=false; fire('GUILDBANK_UPDATE_TABS'); tick(); eq(A.db.itemJournal,nil)
+    MOCK.tabs[2].viewable=true; tick(); eq(A.db.itemJournal,nil); eq(reading(2),nil)
+    open(2); tick(); local snap=assert(A.db.itemJournal[2]); eq(snap.rows[1].actor,'Retrait Protégé')
+    open(2); MOCK.tabs[2].viewable=nil; tick(); eq(A.db.itemJournal[2],snap)
+end)
+
+test('journal web : revérifie le droit natif juste avant de publier la fenêtre',function()
+    local A,fire=load(); local cache,open,tick,reading=nativeJournal(A,fire)
+    cache[2]={n=1,movement('withdraw','Retrait Protégé',6)}
+    open(2); NOW=NOW+0.7; A:tick()
+    local transaction=GetGuildBankTransaction
+    GetGuildBankTransaction=function(...)
+        MOCK.tabs[2].viewable=false
+        return transaction(...)
+    end
+    tick(); eq(A.db.itemJournal,nil); eq(reading(2),nil)
+end)
+
+test('journal web : les déplacements restent locaux et ne redatent pas le journal web',function()
+    local A,fire=load(); local cache,open,tick,reading=nativeJournal(A,fire)
+    local move=movement('move','Déplacement Interne',2,1,2)
+    cache[2]={n=1,move}; open(2); tick()
+    eq(reading(2).rows[1].kind,'move'); eq(A.db.itemJournal,nil)
+    cache[2]={n=3,{'withdraw',nil,leather,3},movement('deposit','Dépôt Fictif',5),move}
+    open(2); tick()
+    local snap=assert(A.db.itemJournal[2]); eq(#snap.rows,2)
+    eq(snap.rows[1].actor,'Inconnu'); eq(snap.rows[1].kind,'withdraw'); eq(snap.rows[2].kind,'deposit')
+    eq(serialize(snap.rows[2]),serialize({kind='deposit',actor='Dépôt Fictif',item='item:2318::::::::60:::::::::',
+        label='Étoffe fictive',count=5,years=0,months=0,days=0,hours=2}))
+    NOW=NOW+7200 -- absolute ages inferred from a frozen cache would now be disjoint
+    cache[2].n=4; table.insert(cache[2],1,movement('move','Autre Déplacement',8,2,1))
+    open(2); tick(); eq(#reading(2).rows,4); eq(A.db.itemJournal[2],snap)
+    local localBefore=reading(2)
+    open(2); cache[2][1][10]=0; tick() -- only the moved item's age drops
+    assert(reading(2)~=localBefore); eq(A.db.itemJournal[2],snap)
+end)
+
+test('journal web : rotation native malgré la même projection après filtrage des déplacements',function()
+    local A,fire=load(); local cache,open,tick,reading=nativeJournal(A,fire)
+    local n=25
+    local before={n=n}
+    for i=1,n-1 do before[i]=movement('move','Déplacement Fictif',i,1,2); before[i][10]=0 end
+    before[n]=movement('deposit','Aulne Fictif',7); before[n][10]=0
+    cache[1]=before; open(1); tick()
+    local old=assert(A.db.itemJournal[1]); eq(#old.rows,1); eq(old.rows[1].hours,0)
+    NOW=NOW+7200; open(1)
+    local after={n=n,movement('deposit','Aulne Fictif',7)}; after[1][10]=0
+    for i=2,n do after[i]=movement('move','Déplacement Fictif',i-1,1,2); after[i][10]=2 end
+    cache[1]=after; fire('GUILDBANKLOG_UPDATE'); tick()
+    local latest=reading(1); assert(latest.observedAt>old.observedAt); eq(latest.rows[1].kind,'deposit')
+    local snap=A.db.itemJournal[1]
+    eq(snap.observedAt,latest.observedAt); eq(#snap.rows,1); eq(snap.rows[1].hours,0)
+    eq(PY_CHECK(LiLiBanque.Export.build(A.db),A.db),'ok')
+end)
+
+test('journal web : rotation à contenu natif identique si la baisse d’âge est confirmée après requête',function()
+    local A,fire=load(); local cache,open,tick,reading=nativeJournal(A,fire)
+    cache[1]={n=1,movement('deposit','Aulne Fictif',7)}; cache[1][1][10]=0
+    open(1); tick(); local old=assert(A.db.itemJournal[1]); local previous=reading(1)
+
+    NOW=NOW+7200; open(1); tick() -- frozen age 0 is not a new operation
+    eq(A.db.itemJournal[1],old); eq(reading(1),previous)
+    cache[1][1][10]=1; open(1); cache[1][1][10]=2; tick() -- ordinary aging after the request
+    eq(A.db.itemJournal[1],old); eq(reading(1),previous)
+
+    open(1); cache[1][1][10]=0
+    NOW=NOW+0.7; A:tick(); eq(A.db.itemJournal[1],old) -- a transient lower age is not enough
+    cache[1][1][10]=2; NOW=NOW+0.7; A:tick(); eq(A.db.itemJournal[1],old)
+    cache[1][1][10]=0; tick()
+    local snap=A.db.itemJournal[1]
+    assert(snap.observedAt>old.observedAt); eq(snap.observedAt,reading(1).observedAt); eq(snap.rows[1].hours,0)
+    NOW=NOW+7200; open(1); tick(); eq(A.db.itemJournal[1],snap)
+end)
+
 test('objets : le vrai journal natif sélectionné remplace la fenêtre, jamais celle d’un autre onglet',function()
     local A,fire=load(); local cache,open,tick,reading,lookups,requests=nativeJournal(A,fire)
     local goldBefore=#requests; assert(goldBefore>0); eq(requests[1],9)
@@ -488,6 +638,8 @@ test('objets : cache froid, partiel ou ancien et événement d’or ne remplacen
     cache[1]={n=2,movement('deposit','Partiel Aulne',4)}; tick(); eq(reading(1),previous)
     cache[1][2]={'deposit','Mauvais Lien','|Hspell:1|h[Piège]|h',1,nil,nil,0,0,0,0}
     tick(); eq(reading(1),previous)
+    cache[1][2]={'deposit','Payload Invalide','|Hitem:2318-7|h[Piège]|h',1,nil,nil,0,0,0,0}
+    tick(); eq(reading(1),previous)
     cache[1][2]=movement('withdraw','Retrait Sureau',2); tick()
     eq(#reading(1).rows,2); assert(reading(1).observedAt>previous.observedAt)
     local longer=reading(1); open(1)
@@ -498,7 +650,7 @@ test('objets : cache froid, partiel ou ancien et événement d’or ne remplacen
     MOCK.tabs[1].viewable=false; tick(); eq(reading(1).rows[1].actor,'Partiel Aulne')
 end)
 
-test('objets : SavedVariables par personnage, export identique et absent des vrais paquets OFFICER',function()
+test('objets : SavedVariables compte et personnage séparées, journal absent des vrais paquets OFFICER',function()
     local A,fire=load(); local cache,open,tick,reading=nativeJournal(A,fire)
     local E,W=LiLiBanque.Export,LiLiBanque.Wire
     local packets,rx={},W.receiver()
@@ -507,10 +659,13 @@ test('objets : SavedVariables par personnage, export identique et absent des vra
         if packet then packets[#packets+1]=assert(W.unpack(packet)) end
         return 0
     end
-    local before=E.build(A.db); local dbBefore=serialize(A.db)
+    local before=E.build(A.db); eq(PY_CHECK(before,A.db),'ok')
     open(1); cache[1]={n=1,movement('deposit','Témoin local',7)}; tick()
     local db,state=LiLiBanqueDB,LiLiBanqueState
-    eq(serialize(db),dbBefore); eq(E.build(db),before); assert(reading(1))
+    local web=assert(db.itemJournal and db.itemJournal[1]); eq(web.rows[1].actor,'Témoin local')
+    eq(db, A.db); eq(LiLiBanqueJournal.itemJournal,nil)
+    assert(reading(1)); assert(web.rows[1]~=reading(1).rows[1]); eq(reading(1).rows[1].destination,1)
+    local after=E.build(db); assert(after~=before); eq(PY_CHECK(after,db),'ok')
     A.sync:hello(); for _=1,80 do NOW=NOW+0.5; A.sync:tick(NOW,false) end
     assert(#packets>0)
     for _,fields in ipairs(packets) do
@@ -518,7 +673,7 @@ test('objets : SavedVariables par personnage, export identique et absent des vra
     end
     local B=load(); guildBank(B); LiLiBanqueDB=db
     GetUnitName=function() return 'Reroll Fictif' end
-    B.frame:fire('OnEvent','PLAYER_LOGIN'); eq(B:itemJournalView(1),nil)
+    B.frame:fire('OnEvent','PLAYER_LOGIN'); eq(B:itemJournalView(1),nil); eq(B.db.itemJournal[1],web)
     LiLiBanqueState=state; B.frame:fire('OnEvent','PLAYER_LOGIN'); eq(B:itemJournalView(1),nil,'un autre perso ne voit pas ce journal')
     A=load(); guildBank(A); LiLiBanqueDB,LiLiBanqueState=db,state; A.frame:fire('OnEvent','PLAYER_LOGIN')
     local s=assert(A:itemJournalView(1)); eq(s.rows[1].actor,'Témoin local')

@@ -19,7 +19,7 @@ Ou à la main : extraire les deux dossiers `LiLiBanque` et `LiLiBanqueJournal` d
 
 ## Journal d’objets
 
-À la banque de guilde, ouvrez le journal d’objets du jeu pour l’onglet voulu, puis `/lili` → Coffre → Journal d’objets. L’addon conserve localement le dernier relevé des mouvements récents, sans modifier la banque.
+Dans la banque de guilde, ouvre le journal d’objets de l’onglet voulu. `/lili` → Coffre → Journal d’objets affiche le dernier relevé local. Pour relire le même onglet, reviens au stock puis rouvre son journal.
 
 ## Licence
 

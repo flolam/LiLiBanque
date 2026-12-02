@@ -2,7 +2,7 @@
 ## Title: LiLiBanque — journal local
 ## Notes: Stockage privé des relevés de LiLiBanque pour ce compte.
 ## Author: La Bande à Li Li
-## Version: 1.4.5
+## Version: 1.4.6
 ## SavedVariables: LiLiBanqueJournal
 
 Storage.lua

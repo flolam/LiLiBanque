@@ -529,9 +529,11 @@ function A:tickStock(t)
 end
 
 -- Object logs are only observed when the player opens the native item log.
--- Forever d9c22e32: GuildBankUI's Log mode queries the selected tab. Its shared
--- GUILDBANKLOG_UPDATE event has no payload and cannot confirm any object reply.
+-- Forever d9c22e32: opening Log mode or clicking a tab while in that mode
+-- queries that tab. GUILDBANKLOG_UPDATE only redraws the native log, has no
+-- tab payload and is shared with gold; it cannot confirm an object reply.
 local ITEM_JOURNAL_LIMIT,ITEM_JOURNAL_SECONDS,ITEM_JOURNAL_INTERVAL=1000,8,0.5
+local ITEM_JOURNAL_EXPORT_LIMIT=100
 local ITEM_KINDS={deposit=true,withdraw=true,move=true}
 local function integer(n,min,max)
     return type(n)=='number' and n>=min and n<=max and n==floor(n)
@@ -544,32 +546,56 @@ local function journalItem(link)
     local inner=link:match('^|c%x%x%x%x%x%x%x%x(|H.*)$')
         or link:match('^|cn[%w_]+:(|H.*)$') or link
     local item,label=inner:gsub('|r$',''):match('^|H(item:%d+[:%d%-]*)|h%[([^|]+)%]|h$')
-    if item and #item<=240 and journalText(label,240) then return item,label end
+    if item and #item<=240 and (item:match('^item:%d+$') or item:match('^item:%d+:'))
+        and journalText(label,240) then return item,label end
 end
 local function sameItemMovement(r,s)
-    -- A relative age changing on its own is not a new window.
     return type(s)=='table' and r.kind==s.kind and r.actor==s.actor and r.item==s.item and r.label==s.label
         and r.count==s.count and r.source==s.source and r.destination==s.destination
 end
-local function sameWindow(a,b)
+local function sameWindow(a,b,withAges)
     if not a or not b or #a~=#b then return false end
-    for i,r in ipairs(a) do if not sameItemMovement(r,b[i]) then return false end end
+    for i,r in ipairs(a) do
+        local s=b[i]
+        if not sameItemMovement(r,s) or withAges and (r.years~=s.years or r.months~=s.months or r.days~=s.days or r.hours~=s.hours) then
+            return false
+        end
+    end
     return true
 end
-local function itemWindowAdvanced(rows,previous)
+local function itemWindowShift(rows,previous)
     -- Native item rows are newest first. A coherent preloaded window which
     -- prepends entries to the previous window can be observed without claiming
-    -- a new server response. A disjoint or backwards cache is not evidence.
-    if not rows or not previous or #rows<#previous or sameWindow(rows,previous) then return false end
+    -- a new server response. Take the longest overlap, not any matching tail.
+    if not rows or not previous or #rows<#previous or sameWindow(rows,previous) then return end
     for offset=1,#rows-1 do
         local n=#rows-offset
         if n<=#previous and (#rows==#previous or n==#previous) then
             local matches=true
             for i=1,n do if not sameItemMovement(rows[offset+i],previous[i]) then matches=false; break end end
-            if matches then return true end
+            if matches then return offset end
         end
     end
-    return false
+end
+local function itemAgeDropped(r,s)
+    local recent,older=r.days*24+r.hours,s.days*24+s.hours
+    if r.years==s.years and r.months==s.months then return recent<older end
+    -- Require a definite drop across calendar units of variable length.
+    return recent+(r.years*366+r.months*31)*24 < older+(s.years*365+s.months*28)*24
+end
+local function itemAgeRotation(rows,baseline)
+    -- These are the same ordered native rows by fingerprint. Compare their
+    -- reported ages, never the apparent dates of a cache read at different times.
+    local found,kept=false,0
+    for i,row in ipairs(rows) do
+        local exportable=row.kind~='move'
+        if exportable then kept=kept+1 end
+        if itemAgeDropped(row,baseline[i]) then
+            if exportable and kept<=ITEM_JOURNAL_EXPORT_LIMIT then return true,true end
+            found=true
+        end
+    end
+    return found,false
 end
 function A:itemJournalTab(tab)
     local name,_,viewable=stockTabInfo(self,tab)
@@ -577,14 +603,46 @@ function A:itemJournalTab(tab)
     if viewable~=true or not journalText(name,240) then return nil,'unknown' end
     return name
 end
-function A:itemJournalView(tab)
-    local name,reason=self:itemJournalTab(tab)
-    if not name then return nil,reason end
+local function localItemJournal(self,tab,name)
     local journals=self.state and self.state.itemJournal
     local s=type(journals)=='table' and journals[tab]
     if type(s)=='table' and s.guild==self.guild and s.character==self.name and s.name==name
-        and integer(s.observedAt,1,4102444800) and type(s.rows)=='table' and #s.rows>0 then return s,'read' end
-    return nil,'unread'
+        and integer(s.observedAt,1,4102444800) and type(s.rows)=='table' and #s.rows>0 then return s end
+end
+function A:itemJournalView(tab)
+    local name,reason=self:itemJournalTab(tab)
+    if not name then return nil,reason end
+    local s=localItemJournal(self,tab,name)
+    return s,s and 'read' or 'unread'
+end
+local function savedItemJournal(self,tab,name)
+    local journals=self.db.itemJournal
+    local snap=type(journals)=='table' and journals[tab]
+    if type(snap)=='table' and snap.name==name and type(snap.rows)=='table'
+        and integer(snap.observedAt,1,4102444800) then return snap end
+end
+local function recordItemJournalExport(self,tab,name,observedAt,rows,localPrevious,exportAgeRotation)
+    if not integer(observedAt,1,4102444800) then return end
+    local out,first={},nil
+    for i,r in ipairs(rows) do
+        if r.kind=='deposit' or r.kind=='withdraw' then
+            first=first or i
+            out[#out+1]={kind=r.kind,actor=r.actor,item=r.item,label=r.label,count=r.count,
+                years=r.years,months=r.months,days=r.days,hours=r.hours}
+            if #out==ITEM_JOURNAL_EXPORT_LIMIT then break end
+        end
+    end
+    local previous=savedItemJournal(self,tab,name)
+    if #out==0 then return end
+    if previous and sameWindow(out,previous.rows) and not exportAgeRotation then
+        -- The same web contents can represent a new occurrence if a deposit or
+        -- withdrawal now sits before the native overlap. Moves alone aren't proof.
+        local shift=localPrevious and localPrevious.observedAt>=previous.observedAt and itemWindowShift(rows,localPrevious.rows)
+        if not shift or first>shift then return end
+    end
+    if type(self.db.itemJournal)~='table' then self.db.itemJournal={} end
+    -- Replace a whole immutable entry; the frame-sliced export can retain this version.
+    self.db.itemJournal[tab]={name=name,observedAt=observedAt,rows=out}
 end
 function A:readItemJournal(tab)
     local n=safe(GetNumGuildBankTransactions,tab)
@@ -621,13 +679,17 @@ function A:observeItemJournalQuery(tab)
     if not name then return end
     local t=clock()
     local baseline=self:readItemJournal(tab)
-    local previous=self:itemJournalView(tab)
+    local previous=localItemJournal(self,tab,name)
     -- A shorter window might be valid, but might also be a truncated cache.
     -- Preserve known rows when the client cannot disambiguate those cases.
     -- A first read or a demonstrable advance may observe a native window
-    -- already in cache. Otherwise require a coherent change after the query.
-    local advanced=previous and itemWindowAdvanced(baseline,previous.rows)
-    self.itemLogRead={tab=tab,name=name,baseline=previous and not advanced and baseline or nil,minRows=math.max(baseline and #baseline or 0,previous and #previous.rows or 0),
+    -- already in cache. So can a matching legacy local window, but only to
+    -- bootstrap an export after confirming it again with fresh native reads.
+    -- Otherwise require a coherent change after the query.
+    local advanced=previous and itemWindowShift(baseline,previous.rows)
+    local bootstrap=previous and not savedItemJournal(self,tab,name) and sameWindow(baseline,previous.rows)
+    self.itemLogRead={tab=tab,name=name,baseline=baseline,allowBaseline=not previous or advanced or bootstrap,
+        minRows=math.max(baseline and #baseline or 0,previous and #previous.rows or 0),
         due=t+ITEM_JOURNAL_INTERVAL,expires=t+ITEM_JOURNAL_SECONDS}
 end
 function A:tickItemJournal(t)
@@ -640,13 +702,21 @@ function A:tickItemJournal(t)
     if t<read.due then return end
     read.due=t+ITEM_JOURNAL_INTERVAL
     local rows=self:readItemJournal(tab)
-    if not rows or #rows<read.minRows or sameWindow(rows,read.baseline) then read.candidate=nil; return end
-    if not sameWindow(rows,read.candidate) then read.candidate=rows; return end
+    if not rows or #rows<read.minRows then read.candidate=nil; return end
+    local ageRotation,exportAgeRotation
+    if sameWindow(rows,read.baseline) then
+        ageRotation,exportAgeRotation=itemAgeRotation(rows,read.baseline)
+        if not read.allowBaseline and not ageRotation then read.candidate=nil; return end
+    end
+    if not sameWindow(rows,read.candidate,ageRotation) then read.candidate=rows; return end
     self.itemLogRead=nil
-    local previous=self:itemJournalView(tab)
-    if previous and sameWindow(rows,previous.rows) then return end
+    if nativeItemTab(self)~=tab or self:itemJournalTab(tab)~=read.name then return end
+    local previous=localItemJournal(self,tab,read.name)
+    local observedAt=now()
+    recordItemJournalExport(self,tab,read.name,observedAt,rows,previous,exportAgeRotation)
+    if not ageRotation and previous and sameWindow(rows,previous.rows) then return end
     if type(self.state.itemJournal)~='table' then self.state.itemJournal={} end
-    self.state.itemJournal[tab]={guild=self.guild,character=self.name,name=read.name,observedAt=now(),rows=rows}
+    self.state.itemJournal[tab]={guild=self.guild,character=self.name,name=read.name,observedAt=observedAt,rows=rows}
     self:updateUI()
 end
 
