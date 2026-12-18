@@ -60,7 +60,7 @@ def expected_payload(db):
         'bankMoney': full.get('bankMoney', [])[-30:], 'gaps': full.get('gaps', []),
         'stock': full.get('stock', {}),
     }
-    for key in ('ledgerEvidence', 'itemJournal'):
+    for key in ('ledgerEvidence', 'itemJournal', 'goldScans'):
         if key in full:
             payload[key] = full[key]
     return payload

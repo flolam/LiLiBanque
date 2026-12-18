@@ -158,7 +158,7 @@ function bank.lastScanText()
     local function lines(n) return n..(n<2 and ' nouvelle ligne' or ' nouvelles lignes') end
     if A.moneyUnconfirmed then
         return (shared and UI.when(shared)..GREY..' · dernier relevé confirmé|r\n' or '')
-            ..GREY..'cache inchangé · nouveau relevé non confirmé|r'
+            ..GREY..'nouveau relevé non confirmé|r'
     end
     -- Line 1: when (local time + age). Line 2: who, and what that reading brought.
     if shared and (not last or shared>last.at) then

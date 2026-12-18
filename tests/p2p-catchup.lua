@@ -62,6 +62,152 @@ local function deposit(name,ts,copper)
     return {kind='deposit',name=name,ts=ts,tsPrecision=3600,copper=copper or 40000}
 end
 
+test('relais : chaque export prouve les deux dépôts avant le premier accord',function()
+    for _,long in ipairs({1,2}) do
+        local net,a,b=network()
+        local single=3-long
+        local old=deposit('Silex Songe',net.wall-60)
+        local current=deposit('Silex Songe',net.wall)
+        net:scan(single,{old},net.wall-60)
+        net:scan(long,{current,current},net.wall)
+        assert(net:untilAt(60,function()
+            for _,p in ipairs({a,b}) do
+                if p.sync:status().state=='matched' and long==2 then
+                    assert(p.db.ledgerEvidence,'accord prématuré, témoin manquant pour '..p.name)
+                end
+            end
+            return a.sync:status().state=='matched' and b.sync:status().state=='matched'
+        end))
+        for _,p in ipairs({a,b}) do
+            eq(count(p.db.ledger),2)
+            if long==2 then
+                eq(count(p.db.ledgerEvidence),1)
+                local slot,r=next(p.db.ledgerEvidence)
+                assert(p.db.ledger[slot] and not p.db.ledger[r.id]); eq(r.source,b.name)
+                eq(r.seenAt,net.wall); eq(r.ts,current.ts); eq(r.copper,40000)
+                eq(r.id,'L:'..b.name..':'..net.wall..':1')
+                p.db.ledgerEvidence=nil
+                p.core.accountJournal(p.db,p.state,p.characterState,p.name,net.wall)
+                eq(p.db.ledgerEvidence[slot].id,r.id)
+            else eq(p.db.ledgerEvidence,nil) end
+            dofile(root..'/LiLiBanque/Export.lua')
+            local text,json=LiLiBanque.Export.build(p.db)
+            eq(not not json:find('"ledgerEvidence"',1,true),long==2)
+            if PY_CHECK then eq(PY_CHECK(text,p.db),'ok') end
+        end
+    end
+end)
+
+test('relais : une preuve hors fenêtre ne bloque pas une autre composante, même après perte',function()
+    local net,a,b=network()
+    local x,y='Silex Songe','Cendre Fictive'
+    local t=net.wall
+    net:scan(1,{deposit(x,t-60),deposit(y,t-60)},t-60)
+    net:scan(2,{deposit(x,t-3600),deposit(y,t),deposit(x,t),deposit(y,t)},t)
+    local lost=false
+    net.drop=function(from,_,f)
+        if from==2 and f and f[1]=='P' and not lost then lost=true; return true end
+    end
+    net:untilAt(610)
+    local asked={}
+    for _,packet in ipairs(net.tx) do
+        local f=packet.fields
+        if packet.from==1 and f[1]=='Q' then
+            local name=a.db.ledger[f[7]].name
+            asked[name]=(asked[name] or 0)+1
+        end
+    end
+    assert(asked[x] and asked[y] and asked[y]>=2 and lost,'la preuve disponible doit être redemandée')
+    dofile(root..'/LiLiBanque/Export.lua')
+    for _,p in ipairs({a,b}) do
+        assert(p.sync:status().state~='matched','preuve de X toujours absente')
+        eq(count(p.db.ledger),4); eq(count(p.db.ledgerEvidence),1)
+        local slot,r=next(p.db.ledgerEvidence)
+        eq(p.db.ledger[slot].name,y); eq(r.name,y); eq(r.source,b.name); eq(r.copper,40000)
+        if PY_CHECK then eq(PY_CHECK(LiLiBanque.Export.build(p.db),p.db),'ok') end
+    end
+end)
+
+test('relais : deux D seuls ne prouvent pas deux positions ; perte, reprise et rejeu',function()
+    local net,a,b,W=network()
+    local r=deposit('Silex Songe',net.wall)
+    net:scan(1,{r},net.wall); net:scan(2,{r,r},net.wall)
+    local proof
+    net.drop=function(from,_,fields)
+        if fields and fields[4]=='ledgerProof' and fields[1]=='P' then
+            proof=fields; return true
+        end
+    end
+    net:untilAt(45)
+    eq(count(a.db.ledger),2); eq(count(net:observations(1)),3); eq(a.db.ledgerEvidence,nil)
+    assert(a.sync:status().state~='matched' and b.sync:status().state~='matched')
+    assert(proof,'aucune preuve émise')
+    local left,right=proof[8]:match('^([^\n]+)\n([^\n]+)$')
+    assert(left and right); eq(#proof,8)
+    local function reject(ids,channel,sender)
+        local f=a.core.copy(proof); f[8]=ids
+        for _,m in ipairs(W.chunks(W.pack(f),'bad')) do
+            a.sync:receive(m,channel or 'OFFICER',sender or b.name..'-Realm')
+        end
+        eq(a.db.ledgerEvidence,nil); eq(next(a.state.ledgerCohorts),nil); eq(count(a.db.ledger),2)
+    end
+    reject(proof[8],'GUILD'); reject(proof[8],'OFFICER','Autre')
+    reject(left); reject(left..'\n'..left); reject(left..'\n'..right..'\n'..right)
+    reject('L:Inconnu:1:1\n'..right); reject(proof[7]..'\n'..right)
+    a.state.inferred.ledger[left]=true; reject(proof[8]); a.state.inferred.ledger[left]=nil
+    local original=net:observations(1)[left]
+    original.tsPrecision=7200; reject(proof[8]); original.tsPrecision=3600
+    net.drop=nil; a.sync:hello(); b.sync:hello()
+    assert(net:untilAt(45,function() return a.sync:status().state=='matched' and b.sync:status().state=='matched' end))
+    eq(count(a.db.ledgerEvidence),1); eq(count(a.db.ledger),2)
+    for _,m in ipairs(W.chunks(W.pack(proof),'again')) do a.sync:receive(m,'OFFICER',b.name..'-Realm') end
+    eq(count(a.db.ledgerEvidence),1); eq(count(a.db.ledger),2)
+    -- A new request for proof disowns an earlier K even if H is unchanged.
+    local q={'Q',a.guild,a.name,'ledgerProof',b.name,proof[6],proof[7]}
+    for _,m in ipairs(W.chunks(W.pack(q),'againQ')) do a.sync:receive(m,'OFFICER',b.name..'-Realm') end
+    assert(a.sync:status().state~='matched','ancienne confirmation réutilisée')
+end)
+
+test('relais : une troisième position non certifiée ne complète pas une paire',function()
+    local net,a,b=network()
+    local r=deposit('Silex Songe',net.wall)
+    net:scan(1,{r},net.wall); net:scan(2,{r,r},net.wall)
+    -- An extra D from the same origin does not put it in the native pair.
+    local extra=b.core.copy(r); extra.id='L:'..b.name..':'..net.wall..':3'
+    extra.source=b.name; extra.seenAt=net.wall
+    b.core.merge(b.db,b.state,'ledger',extra)
+    net:untilAt(50)
+    eq(count(a.db.ledger),3); eq(count(b.db.ledger),3)
+    assert(a.sync:status().state~='matched' and b.sync:status().state~='matched')
+    eq(a.db.ledgerEvidence,nil); eq(next(a.state.ledgerCohorts),nil)
+    for _,packet in ipairs(net.tx) do assert(packet.fields[1]~='P','une paire ne certifie pas trois positions') end
+end)
+
+test('relais successifs : composantes disjointes et troisième officier sans relecture',function()
+    for _,pair in ipairs({false,true}) do
+        local net,a,b=network()
+        local old=deposit('Silex Songe',net.wall-18000)
+        local recent=deposit('Silex Songe',net.wall)
+        local n=pair and 4 or 3
+        net:scan(1,{old,recent},net.wall)
+        net:scan(2,pair and {old,old,recent,recent} or {old,recent,recent},net.wall)
+        local function check(p)
+            assert(net:untilAt(50,function() return a.sync:status().state=='matched' and p.sync:status().state=='matched' end),
+                'pas de convergence des preuves pour '..p.name)
+            for _,peer in ipairs({a,p}) do
+                eq(count(peer.db.ledger),n); eq(count(peer.db.ledgerEvidence),n-2)
+                for slot,r in pairs(peer.db.ledgerEvidence) do
+                    eq(peer.db.ledger[slot].ts,r.ts); eq(r.source,b.name)
+                end
+            end
+        end
+        check(b)
+        local third=net:join(2,'Mélisse Fictive')
+        a.sync:hello(); check(third)
+        eq(third.db.goldScans,nil); eq(#third.db.gaps,0); eq(#third.db.bankMoney,0)
+    end
+end)
+
 test('statut: le retour sur le main ne déclare pas égal un pair encore en retard',function()
     for _,altName in ipairs({'Arin Fictif','Zorin Fictif'}) do
         local net,main,peer=network()

@@ -417,6 +417,68 @@ test('migration : ancien main dont le marqueur a été recanonisé peut relever 
  NOW=NOW+10; scanDeposits({'Aurelle','Brielle','Brielle'}); eq(A.newLines,1)
  eq(donorCount(A.db,'Brielle'),2); eq(#A.db.gaps,0)
 end)
+test('solde : même seconde, témoin exact et ordre persistant sans redater',function()
+ loadAddon(); local A=switchCharacter('Orin Fictif',1797000000)
+ local cash=0; GetGuildBankMoney=function() return cash end
+ fire('GUILDBANKFRAME_OPENED'); local list=A.db.bankMoney
+ eq(#list,1); eq(list[1].officer,A.name); eq(list[1].sequence,nil)
+ cash=120000; fire('GUILDBANK_UPDATE_MONEY'); fire('GUILDBANKLOG_UPDATE'); fire('GUILDBANKFRAME_CLOSED')
+ eq(#list,2); eq(list[2].sequence,1); eq(list[2].at,list[1].at); eq(list[2].officer,A.name)
+ A=switchCharacter('Velka Fictive',NOW); GetGuildBankMoney=function() return cash end
+ fire('GUILDBANKFRAME_OPENED'); list=A.db.bankMoney; eq(#list,2)
+ cash=0; fire('GUILDBANK_UPDATE_MONEY'); eq(list[3].sequence,2); eq(list[3].officer,A.name)
+ eq(list[3].at,list[1].at); eq(list[3].copper,0); eq(list[2].officer,'Orin Fictif')
+ NOW=NOW+1; cash=70000; fire('GUILDBANK_UPDATE_MONEY'); eq(list[4].sequence,nil); eq(list[4].officer,A.name)
+ eq(PY_CHECK(LiLiBanque.Export.build(A.db),A.db),'ok')
+ local legacy={bankMoney={{at=NOW,copper=10},{at=NOW,copper=11}}}
+ LiLiBanque.Core.money(legacy,NOW,12,A.name); eq(legacy.bankMoney[3].sequence,2)
+ eq(legacy.bankMoney[1].officer,nil); eq(legacy.bankMoney[2].sequence,nil)
+end)
+
+test('solde : une nouvelle réponse native confirme le même montant sans redater le journal',function()
+ for _,cash in ipairs({80000,0}) do
+  loadAddon(); local A=switchCharacter('Velka Fictive',1797000000)
+  GetGuildBankMoney=function() return cash end
+  scanDeposits({'Alpha Fictif','Beta Fictive'})
+  local list=A.db.bankMoney; local at=NOW; eq(#list,1)
+  NOW=at+600; fire('GUILD_ROSTER_UPDATE'); fire('GUILDBANK_UPDATE_MONEY') -- banque fermée
+  fire('GUILDBANKFRAME_OPENED'); fire('GUILDBANKLOG_UPDATE') -- cache inchangé, événement partagé
+  eq(#list,1); eq(list[1].at,at)
+  GetGuildBankMoney=function() return nil end; fire('GUILDBANK_UPDATE_MONEY'); eq(#list,1)
+  GetGuildBankMoney=function() return cash end
+  fire('GUILDBANK_UPDATE_MONEY'); fire('GUILDBANK_UPDATE_MONEY'); fire('GUILDBANKFRAME_CLOSED')
+  eq(#list,2); eq(list[1].at,at); eq(list[2].at,NOW); eq(list[2].copper,cash)
+  eq(list[2].officer,A.name); eq(list[2].sequence,nil)
+  eq(A.db.goldScans[A.name],at); eq(A.journal.bankScanAt,at); eq(count(A.db.ledger),2)
+  eq(PY_CHECK(LiLiBanque.Export.build(A.db),A.db),'ok')
+ end
+end)
+
+test('journal d’or : une réponse partielle ne valide ni trou ni relevé, même après rechargement',function()
+ for _,cache in ipairs({'Alpha','Beta','Autre'}) do
+  loadAddon(); local A=switchCharacter('Orin Fictif',1797000000)
+  scanDeposits({'Alpha','Beta'})
+  A=switchCharacter('Velka Fictive',NOW+60)
+  local names={cache}; local E=LiLiBanque.Export
+  GetNumGuildBankMoneyTransactions=function() return #names end
+  GetGuildBankMoneyTransaction=function(i) return 'deposit',names[i],40000,0,0,0,0 end
+  fire('GUILDBANKFRAME_OPENED'); local before=E.build(A.db); local checkpoint=A.journal.checkpoints.ledger
+  fire('GUILDBANKLOG_UPDATE'); assert(A.pending,'la réponse or doit encore pouvoir arriver')
+  eq(E.build(A.db),before); eq(A.journal.checkpoints.ledger,checkpoint); eq(#SOUNDS,0)
+  eq(A.journal.bankScanAt,1797000000); eq(#A.journal.moneyRows,2)
+  if cache=='Autre' then
+   update(2); fire('GUILDBANKLOG_UPDATE'); update(8)
+   assert(not A.pending and A.moneyUnconfirmed); eq(E.build(A.db),before)
+   fire('GUILDBANKFRAME_CLOSED'); fire('GUILDBANKFRAME_OPENED')
+  end
+  NOW=NOW+1; names={'Alpha','Beta','Gamma'}; fire('GUILDBANKLOG_UPDATE')
+  eq(count(A.db.ledger),3); eq(#A.db.gaps,0); eq(A.newLines,1); eq(A.db.goldScans[A.name],NOW)
+  eq(A.db.goldScans['Orin Fictif'],1797000000)
+  local complete=E.build(A.db); eq(PY_CHECK(complete,A.db),'ok')
+  fire('GUILDBANKFRAME_CLOSED'); NOW=NOW+30; scanDeposits(names); eq(E.build(A.db),complete)
+ end
+end)
+
 test('journal d’or : le cache inchangé ne confirme pas une réponse objets après rechargement',function()
  local A=loadAddon(); fire('PLAYER_LOGIN'); scanDeposits({'Aurelle'})
  local before=A.journal.localLedgerAt
@@ -462,7 +524,7 @@ test('export : solde, lignes et preuves sont figés au même instant',function()
   A.db.events[id]={id=id,kind='join',player='Recrue fictive '..i,actor='',ts=NOW,tsPrecision=3600}
  end
  for i=1,300 do historical(i) end
- local before=E.build(A.db); local job=E.job(A.db)
+ local before=E.build(A.db); eq(PY_CHECK(before,A.db),'ok'); local job=E.job(A.db)
  eq(job:step(),false)
  -- A lexically earlier observer supplies one line, redistributing both IDs.
  local peer=row('Aurelle',NOW)
@@ -862,14 +924,15 @@ test('trou visible : rouge, son natif, intervalle local, état et diagnostic per
  local before=NOW; NOW=NOW+600; fire('GUILD_ROSTER_UPDATE') -- never the previous bank scan
  GetGuildBankMoneyTransaction=function() return 'deposit','Lunor Brumebleue',60000,0,0,0,0 end
  CHAT={}; NOW=NOW+600; A:scanNow(); fire('GUILDBANKLOG_UPDATE')
- eq(#A.db.gaps,1); eq(count(A.db.gaps[1]),2) -- server contract unchanged
+ eq(#A.db.gaps,1); eq(count(A.db.gaps[1]),4)
+ local id=assert(A.db.gaps[1].id); eq(A.db.gaps[1].officer,A.name)
  local alert=assert(chat('dépôts ont pu être perdus'),'rotation annoncée')
  assert(alert:find('|cffff6060',1,true)); assert(alert:find(date('%d/%m %H:%M',before),1,true))
  assert(alert:find(date('%d/%m %H:%M',NOW),1,true)); assert(alert:find('vérifiez sur le site',1,true))
  eq(#SOUNDS,1); eq(SOUNDS[1],856)
  SlashCmdList.LILIBANQUE(''); assert(LiLiBanque.UI.sections[1].panel.values.gaps.text:find('dépôts ont pu être perdus',1,true))
  CHAT={}; A:scanNow(); fire('GUILDBANKLOG_UPDATE'); eq(chat('dépôts ont pu être perdus'),nil); eq(#SOUNDS,1)
- loadAddon(true); fire('PLAYER_LOGIN'); CHAT={}; SlashCmdList.LILIBANQUE('diag')
+ loadAddon(true); fire('PLAYER_LOGIN'); eq(LiLiBanqueDB.gaps[1].id,id); CHAT={}; SlashCmdList.LILIBANQUE('diag')
  assert(chat('Dernier trou : ')); assert(chat(date('%d/%m %H:%M',before)))
 end)
 test('rappel au login : banque connue seulement, dernier journal et pas roster',function()
@@ -924,14 +987,22 @@ test('synchro : aucun nouveau relevé annoncé pour un cache inchangé',function
    while #received>0 do peer:receive(table.remove(received,1),'OFFICER',A.name) end
   end
  end
- flush(); eq(s.bankScanAt,200000)
+ flush(); eq(s.bankScanAt,200000); eq(db.goldScans,nil); eq(A.db.goldScans[A.name],200000)
  -- An unindexed event cannot confirm an unchanged window.
  local at=NOW+100; NOW=at; A:scanNow(); fire('GUILDBANKLOG_UPDATE'); assert(A.pending)
- update(10); flush(); eq(s.bankScanAt,200000); assert(A.moneyUnconfirmed)
- -- A changed window only containing already recorded rows is a new reading.
+ update(10); flush(); eq(s.bankScanAt,200000); assert(A.moneyUnconfirmed); eq(A.db.goldScans[A.name],200000)
+ -- A shortened window of known rows cannot certify a new reading.
  at=NOW+100; NOW=at; GetNumGuildBankMoneyTransactions=function() return 1 end
- A:scanNow(); fire('GUILDBANKLOG_UPDATE'); eq(A.newLines,0)
- flush(); eq(s.bankScanAt,at)
+ A:scanNow(); fire('GUILDBANKLOG_UPDATE'); eq(A.newLines,0); assert(A.pending)
+ flush(); eq(s.bankScanAt,200000); eq(A.db.goldScans[A.name],200000)
+ -- A complete extension with a deposit already received via relay can.
+ local third=row('Aurelle',at); third.id='L:Autre:'..at..':1'; third.seenAt=at; third.source='Autre'
+ LiLiBanque.Core.merge(A.db,A.journal,'ledger',third)
+ local get=GetGuildBankMoneyTransaction
+ GetNumGuildBankMoneyTransactions=function() return 3 end
+ GetGuildBankMoneyTransaction=function(i) if i<3 then return get(i) end; return 'deposit','Aurelle',40000,0,0,0,0 end
+ fire('GUILDBANKLOG_UPDATE'); eq(A.newLines,0); assert(not A.pending)
+ flush(); eq(s.bankScanAt,at); eq(db.goldScans,nil); eq(A.db.goldScans[A.name],at)
  -- With an older peer, received ledger rows provide a conservative lower bound.
  local empty,se=LiLiBanque.Core.init(nil,nil,A.guild)
  local rx=S.new(empty,se,'Autre Officier',A.guild,function() return 0 end,function() return NOW end,function() return NOW end)
@@ -1027,7 +1098,7 @@ test('préférence et anti-spam survivent au reset local',function()
 end)
 test('journal refusé ou vide ne rafraîchit pas le dernier succès ; solde seul reste inconnu',function()
  local A=loadAddon(); fire('PLAYER_LOGIN'); fire('GUILDBANKFRAME_OPENED'); fire('GUILDBANKLOG_UPDATE')
- local last=A.journal.bankScanAt; NOW=NOW+100
+ local last=A.journal.bankScanAt; eq(A.db.goldScans[A.name],last); NOW=NOW+100
  GetNumGuildBankMoneyTransactions=function() return 0 end
  A:scanNow(); fire('GUILDBANKLOG_UPDATE'); update(4)
  eq(LiLiBanque.Core.bankScanTime(A.db,A.journal,NOW),last)
@@ -1035,12 +1106,12 @@ test('journal refusé ou vide ne rafraîchit pas le dernier succès ; solde seul
  eq(LiLiBanque.Core.bankScanTime(A.db,A.journal,NOW),last)
  A=loadAddon(); fire('PLAYER_LOGIN'); A.db.bankMoney={{at=100,copper=0}}
  CHAT={}; update(0); assert(chat('dernier relevé du journal d’or inconnu'))
- eq(A.journal.bankScanAt,nil)
+ eq(A.journal.bankScanAt,nil); eq(A.db.goldScans,nil)
 end)
 test('rotation après mise à jour : date du dernier succès, pas première observation ni roster',function()
  local A=loadAddon(); fire('PLAYER_LOGIN'); fire('GUILDBANKFRAME_OPENED'); fire('GUILDBANKLOG_UPDATE')
- NOW=NOW+100; GetNumGuildBankMoneyTransactions=function() return 1 end
- A:scanNow(); fire('GUILDBANKLOG_UPDATE')
+ NOW=NOW+100; GetNumGuildBankMoneyTransactions=function() return 3 end
+ A:scanNow(); fire('GUILDBANKLOG_UPDATE'); eq(A.newLines,1)
  local previous=NOW; A.journal.localLedgerAt=nil
  NOW=NOW+100; fire('GUILD_ROSTER_UPDATE')
  GetGuildBankMoneyTransaction=function() return 'deposit','Lunor Brumebleue',60000,0,0,0,0 end
@@ -1281,8 +1352,10 @@ test('coffre : huit onglets pleins et export par tranches sans perte',function()
  fire('PLAYER_LOGIN'); fire('GUILDBANKFRAME_OPENED')
  for tab=1,8 do
   MOCK.currentTab=tab -- each successful response belongs to the selected queried tab
+  local full=MOCK.tabs[tab].slots; MOCK.tabs[tab].slots={}
   update(1); eq(#MOCK.queries,tab); eq(MOCK.queries[tab].tab,tab)
   if tab>1 then assert(MOCK.queries[tab].at-MOCK.queries[tab-1].at>=1) end
+  MOCK.tabs[tab].slots=full -- a demonstrable change after the query
   fire('GUILDBANKBAGSLOTS_CHANGED'); update(0.5)
   eq(count(A.db.stock[tab].slots),98)
  end
@@ -1324,6 +1397,34 @@ test('régression revue : événement onglet 1 ne valide ni cache froid ni cache
   print('   revue '..(stale and 'cache ancien' or 'cache froid')..' : 20 objets et horodatage conservés')
  end
 end)
+test('coffre : un autre onglet ne confirme pas le stock périmé sans référence locale',function()
+ for _,mode in ipairs({'close','timeout','fresh','confirmed','denied'}) do
+  local A=loadAddon(); NOW=1797000100; GetServerTime=function() return math.floor(NOW) end
+  local slot={item='item:2318',count=3,name='Light Leather',quality=1}
+  MOCK.tabs[1].slots[3]=slot
+  MOCK.tabs[2]={name='Deux',icon=133784,viewable=true,slots={}}
+  GetNumGuildBankTabs=function() return #MOCK.tabs end
+  MOCK.currentTab=2; fire('PLAYER_LOGIN'); fire('GUILDBANKFRAME_OPENED'); update(1)
+  MOCK.currentTab=1; update(2); eq(MOCK.queries[2].tab,1)
+  local E=LiLiBanque.Export; local initial=E.build(A.db)
+  fire('GUILDBANKBAGSLOTS_CHANGED'); update(0.5) -- signal tardif de l’onglet 2
+  eq(A.db.stock[1],nil); eq(E.build(A.db),initial)
+  if mode=='fresh' then
+   slot.count=20; fire('GUILDBANKBAGSLOTS_CHANGED'); update(1)
+   eq(A.db.stock[1].slots[3].count,20); eq(A.db.stock[1].scannedAt,math.floor(NOW))
+  elseif mode=='confirmed' then
+   fire('GUILDBANKBAGSLOTS_CHANGED'); update(0.5); eq(A.db.stock[1],nil)
+   update(1); eq(#MOCK.queries,3); eq(A.db.stock[1],nil)
+   fire('GUILDBANKBAGSLOTS_CHANGED'); update(0.5); eq(A.db.stock[1].slots[3].count,3)
+  else
+   if mode=='denied' then MOCK.tabs[1].viewable=false; update(1); fire('GUILDBANKBAGSLOTS_CHANGED'); update(1) end
+   if mode=='timeout' then update(1); update(11); eq(A.stockScan,nil) end
+   fire('GUILDBANKFRAME_CLOSED'); eq(A.db.stock[1],nil); eq(E.build(A.db),initial)
+  end
+  eq(PY_CHECK(E.build(A.db),A.db),'ok')
+ end
+end)
+
 test('coffre : une réponse A ne rajeunit pas le cache B périmé',function()
  for _,cache in ipairs({7,0}) do
   local A=loadAddon(); fire('PLAYER_LOGIN')
@@ -1404,6 +1505,8 @@ test('coffre confirmé : sélectionner un onglet tardivement impose une nouvelle
  MOCK.currentTab=2; fire('GUILDBANKBAGSLOTS_CHANGED'); update(0.5)
  eq(A.db.stock[2],nil) -- event occurred before a query issued with tab 2 selected
  eq(#MOCK.queries,2); eq(MOCK.queries[2].tab,2); update(1); eq(A.db.stock[2],nil)
+ fire('GUILDBANKBAGSLOTS_CHANGED'); update(0.5); eq(A.db.stock[2],nil)
+ update(1); eq(MOCK.queries[3].tab,2)
  fire('GUILDBANKBAGSLOTS_CHANGED'); update(0.5); eq(A.db.stock[2].slots[98].count,20)
 end)
 test('coffre confirmé : onglet sélectionné prioritaire au nouveau passage',function()

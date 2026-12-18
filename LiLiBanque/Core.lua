@@ -1,7 +1,7 @@
 -- LiLiBanque: pure data layer, Lua 5.1. No WoW globals or executable deserialization.
 LiLiBanque = LiLiBanque or {}
 local C = {}; LiLiBanque.Core = C
-C.VERSION = '1.4.6'
+C.VERSION = '1.4.7'
 local moneyKinds = {deposit=true,withdraw=true,repair=true,withdrawForTab=true,buyTab=true,depositSummary=true}
 local eventKinds = {join=true,leave=true,remove=true,promote=true,demote=true,invite=true}
 function C.copy(t) local o={}; for k,v in pairs(t) do o[k]=v end; return o end
@@ -131,6 +131,87 @@ local function refreshLedgerEvidence(db,s)
         end
     end
     db.ledgerEvidence=next(evidence) and evidence or nil
+end
+
+-- An equal set of D records is insufficient if a connected date window
+-- spans several canonical observers. In that case the server also needs a
+-- complete native cohort. Only request/relay IDs already in the inventory.
+function C.ledgerProofs(db,s)
+    local groups,proofs,byOriginal={},{},{}
+    for id,r in pairs(db.ledger) do
+        local key=evidenceKey(r)
+        local group=groups[key] or {}; groups[key]=group
+        group[#group+1]={slot=id,observer=origin(r),lo=r.ts-r.tsPrecision,hi=r.ts+r.tsPrecision}
+    end
+    for _,windows in pairs(groups) do
+        if #windows>1 then
+            table.sort(windows,function(a,b) return a.lo<b.lo or a.lo==b.lo and a.slot<b.slot end)
+            local first=1
+            while first<=#windows do
+                local start=windows[first]; local last,hi,mixed=first,start.hi,false
+                while last<#windows and windows[last+1].lo<=hi do
+                    last=last+1; hi=math.max(hi,windows[last].hi)
+                    if windows[last].observer~=start.observer then mixed=true end
+                end
+                if mixed then
+                    local slots,ids,observer={},{}
+                    local complete=true
+                    for i=first,last do
+                        local slot=windows[i].slot; slots[slot]=true
+                        local r=db.ledgerEvidence and db.ledgerEvidence[slot] or db.ledger[slot]
+                        observer=observer or origin(r)
+                        if origin(r)~=observer then complete=false end
+                        ids[#ids+1]=r.id
+                    end
+                    local component={slots=slots,n=#ids,lo=start.lo,hi=hi}
+                    proofs[start.slot]=component
+                    if complete then
+                        for _,id in ipairs(ids) do byOriginal[id]=component end
+                    end
+                end
+                first=last+1
+            end
+        end
+    end
+    -- A D from the same observer outside the native cohort must never
+    -- acquire a position by association. Require a *single* certificate
+    -- containing the entire component, even when re-relaying.
+    if next(byOriginal) then
+        for _,cohort in pairs(s.ledgerCohorts or {}) do
+            local found={}
+            for _,id in ipairs(cohort) do
+                local component=byOriginal[id]
+                if component and not component.ids then
+                    local ids=found[component] or {}; found[component]=ids
+                    ids[#ids+1]=id
+                    if #ids==component.n then component.ids=ids end
+                end
+            end
+        end
+    end
+    return proofs
+end
+
+-- A targeted certificate names original IDs, never amounts or dates. Require
+-- one exact original per resolved slot in this component. D alone, inferred
+-- legacy claims and even a valid cohort from a different window can't qualify.
+function C.acceptLedgerProof(db,s,component,ids)
+    if not s.ledgerCohorts or not component or component.ids or #ids~=component.n
+        or #ids<2 or #ids>EVIDENCE_LIMIT then return end
+    local observer=origin({id=ids[1]}); local seen={}
+    for _,id in ipairs(ids) do
+        local slot=resolve(s.aliases.ledger,id)
+        local r=exactOriginal(s,id,observer)
+        if not r or seen[slot] or not component.slots[slot] or not C.same(r,db.ledger[slot],'ledger')
+            or origin(db.ledger[slot])~=observer and (r.ts-r.tsPrecision<component.lo or r.ts+r.tsPrecision>component.hi) then return end
+        seen[slot]=true
+    end
+    table.sort(ids)
+    local previous=s.ledgerCohorts[ids[1]]
+    if previous and #previous>=#ids then return end
+    s.ledgerCohorts[ids[1]]=ids
+    refreshLedgerEvidence(db,s)
+    return true
 end
 
 -- One claim per origin per occurrence: repeated equal rows from an officer are NOT a set.
@@ -264,7 +345,11 @@ function C.scan(db,s,col,rows,now,source)
                 if r and (not from or r.seenAt>from) then from=r.seenAt end
             end
         end
-        db.gaps[#db.gaps+1]={at=now,reason='rollover'}
+        -- Freeze the identity and the actual observer when the hole is found.
+        -- The account's character list and the canonical ledger can change.
+        local id=string.format('G1:%d:%d:%06x%06x%06x:%s',now,#db.gaps+1,
+            math.random(0,0xffffff),math.random(0,0xffffff),math.random(0,0xffffff),source)
+        db.gaps[#db.gaps+1]={at=now,reason='rollover',id=id,officer=source}
         gap={at=now,from=from}; s.lastGap=gap
     end
     if overlap>0 then
@@ -300,7 +385,7 @@ function C.scan(db,s,col,rows,now,source)
     end
     return added,gap
 end
--- Scan time is internal, never part of the exported DB. A roster timestamp is not a bank scan.
+-- The reminder also uses internal peer hints. Only Addon.scanMoney writes exportable proof.
 function C.validScanAt(at,now)
     return type(at)=='number' and at==at and at>0 and at<=4102444800
         and at==math.floor(at) and at<=now+300
@@ -435,8 +520,24 @@ function C.bankScanTime(db,s,now)
     for _,r in pairs(db.ledger) do take(r.seenAt) end
     if at>0 then s.bankScanAt=at; return at end
 end
-function C.money(db,now,copper)
+function C.money(db,now,copper,officer,confirmed)
     if type(copper)~='number' or copper<0 or copper~=math.floor(copper) then return end
     local last=db.bankMoney[#db.bankMoney]
-    if not last or last.copper~=copper then db.bankMoney[#db.bankMoney+1]={at=now,copper=copper} end
+    -- Only a later, explicit balance update can confirm an unchanged value
+    -- after conflicting observations. Never redate the previous witness.
+    if last and last.copper==copper and (not confirmed or not officer or now<=last.at) then return end
+    local sequence
+    if last and last.at==now then
+        -- Unnumbered first reading is ordinal zero. Count any legacy suffix
+        -- without editing it (an export may already reference those rows).
+        sequence=0
+        for i=#db.bankMoney,1,-1 do
+            local row=db.bankMoney[i]
+            if row.at~=now then break end
+            sequence=sequence+1
+            if row.sequence then sequence=sequence+row.sequence; break end
+        end
+        if sequence>65535 then return end
+    end
+    db.bankMoney[#db.bankMoney+1]={at=now,copper=copper,officer=officer,sequence=sequence}
 end

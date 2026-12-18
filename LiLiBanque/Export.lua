@@ -190,7 +190,7 @@ function E.payload(db)
         schema = db.schema, addonVersion = db.addonVersion, guild = db.guild,
         scannedBy = db.scannedBy or {}, ledger = db.ledger or {}, events = db.events or {},
         roster = db.roster or {scannedAt = 0, members = {}}, bankMoney = money, gaps = db.gaps or {},
-        stock = db.stock or {}, ledgerEvidence = db.ledgerEvidence, itemJournal = db.itemJournal,
+        stock = db.stock or {}, ledgerEvidence = db.ledgerEvidence, itemJournal = db.itemJournal, goldScans = db.goldScans,
     }
 end
 
@@ -209,7 +209,7 @@ function E.job(db)
         -- replaced as a unit by scans and sync, as are the roster and proof map.
         -- In particular, a proof cannot outlive its anchor within this export.
         local payload = E.payload(db)
-        for _,k in ipairs({'scannedBy','ledger','events','gaps','stock','itemJournal'}) do
+        for _,k in ipairs({'scannedBy','ledger','events','gaps','stock','itemJournal','goldScans'}) do
             if type(payload[k])=='table' then
                 local snapshot={}; for key,value in pairs(payload[k]) do snapshot[key]=value end
                 payload[k]=snapshot

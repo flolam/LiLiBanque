@@ -342,6 +342,69 @@ function S.new(db,state,name,guild,send,clock,wallTime,stockPolicy)
         stockHello()
         self.nextHello=self.clock()+HELLO_INTERVAL
     end
+    -- Extra column/operations are ignored by legacy peers. Keep H/I/R/D
+    -- unchanged. Only mixed-observer components require a second handshake:
+    -- Q asks for an already-known component, P certifies its original IDs,
+    -- K confirms a complete export for this ledger digest. Retry on later H.
+    local proofCache
+    local function proofs(digest)
+        if not proofCache or proofCache.digest~=digest or proofCache.evidence~=db.ledgerEvidence then
+            proofCache={digest=digest,evidence=db.ledgerEvidence,groups=C.ledgerProofs(db,state)}
+        end
+        return proofCache.groups
+    end
+    local function checkProof(peer,compared,now)
+        local groups=proofs(compared.digest)
+        if not next(groups) then return end
+        compared.needsProof=true; compared.missing=nil
+        -- Keep a single outstanding Q during its retry delay. Then rotate in
+        -- stable slot order: a peer may never have proof for one component.
+        local previous=peer.requestKey
+        if previous and groups[previous] and not groups[previous].ids and now<peer.requestAfter then
+            compared.missing=previous
+            return
+        end
+        local first,following
+        for key,group in pairs(groups) do
+            if not group.ids then
+                if not first or key<first then first=key end
+                if previous and key>previous and (not following or key<following) then following=key end
+            end
+        end
+        local key=following or first
+        if key then
+            compared.missing=key
+            if self:packet('Q',peer.name,'ledgerProof',{compared.digest,key}) then
+                peer.requestKey=key; peer.requestAfter=now+RETRY_DELAY
+            end
+            return
+        end
+        self:packet('K',peer.name,'ledgerProof',{compared.digest})
+    end
+    local function receiveProof(peer,f,now)
+        local compared=peer.ledgerCompared
+        if f[3]~=self.name or not compared or not compared.equal or not compared.needsProof
+            or compared.digest~=f[6] or now-compared.at>PEER_FRESH
+            or compared.seq~=state.seq or compared.rx~=self.ledgerRx then return end
+        if f[1]=='K' and #f==6 then
+            peer.readyDigest=f[6]; peer.readyAt=now
+        elseif f[1]=='Q' and #f==7 then
+            local group=proofs(f[6])[f[7]]
+            if group then peer.readyDigest=nil end
+            if group and group.ids and (peer.sentKey~=f[7] or now>=peer.sentAfter) then
+                if self:packet('P',peer.name,'ledgerProof',{f[6],f[7],table.concat(group.ids,'\n')}) then
+                    peer.sentKey=f[7]; peer.sentAfter=now+RETRY_DELAY
+                end
+            end
+        elseif f[1]=='P' and #f==8 and compared.missing==f[7] then
+            local ids={}
+            for id in (f[8]..'\n'):gmatch('(.-)\n') do
+                if #ids>=200 or not plainText(id,200) then return end
+                ids[#ids+1]=id
+            end
+            if C.acceptLedgerProof(db,state,proofs(f[6])[f[7]],ids) then checkProof(peer,compared,now) end
+        end
+    end
     function self:status(now)
         now=now or self.clock()
         if self.locked or self.q.blocked then return {state='paused'} end
@@ -355,7 +418,9 @@ function S.new(db,state,name,guild,send,clock,wallTime,stockPolicy)
                     if compared.equal then
                         -- Core.scan increments seq even when new original evidence
                         -- is deduplicated into an existing canonical occurrence.
-                        if compared.seq==self.state.seq and compared.rx==self.ledgerRx then nextState='matched' end
+                        if compared.seq==self.state.seq and compared.rx==self.ledgerRx
+                            and (not compared.needsProof or not compared.missing and peer.readyDigest==compared.digest
+                                and now-peer.readyAt<=PEER_FRESH) then nextState='matched' end
                     elseif peer.jobs.ledger or peer.requests.ledger and peer.requests.ledger.count>0
                         or peer.ledgerWorkAt and now-peer.ledgerWorkAt<=RETRY_DELAY then nextState='catchup' end
                 end
@@ -462,7 +527,12 @@ function S.new(db,state,name,guild,send,clock,wallTime,stockPolicy)
             end
             return
         end
+        if col=='ledgerProof' then
+            if peer.name==peerName then receiveProof(peer,f,now) end
+            return
+        end
         if peer.name~=peerName then
+            peer.requestKey=nil; peer.sentKey=nil; peer.readyDigest=nil
             peer.name=peerName; peer.hello={}; peer.jobs={}; peer.requests={}
             peer.ledgerAt=nil; peer.ledgerCompared=nil; peer.ledgerWorkAt=nil; peer.echo=nil
         end
@@ -483,13 +553,18 @@ function S.new(db,state,name,guild,send,clock,wallTime,stockPolicy)
             local digest=W.digest(C.observations(self.db,self.state,col))
             if col=='ledger' then
                 peer.ledgerAt=now
-                peer.ledgerCompared={at=now,equal=f[5]==digest,seq=self.state.seq,rx=self.ledgerRx}
+                peer.ledgerCompared={at=now,equal=f[5]==digest,seq=self.state.seq,rx=self.ledgerRx,digest=digest}
             end
             if f[5]==digest then
                 peer.jobs[col]=nil; peer.requests[col]=nil
                 -- Echo a new matching ledger digest once so a peer that just
                 -- finished receiving need not wait for the next periodic H.
-                if col=='ledger' and peer.echo~=digest and self:packet('H',peerName,col,{digest}) then peer.echo=digest end
+                if col=='ledger' then
+                    -- Authorize the same digest at the recipient before sending
+                    -- a targeted request; a Q arriving before H is ignored.
+                    if peer.echo~=digest and self:packet('H',peerName,col,{digest}) then peer.echo=digest end
+                    checkProof(peer,peer.ledgerCompared,now)
+                end
             elseif not peer.jobs[col] and (not peer.hello[col] or now-peer.hello[col]>=30) then
                 peer.hello[col]=now; self.turn=self.turn+1
                 peer.jobs[col]={col=col,target=peerName,turn=self.turn,start=1}

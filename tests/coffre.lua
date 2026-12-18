@@ -367,6 +367,30 @@ local function movement(kind,name,count,src,dst)
     return {kind,name,leather,count,src,dst,0,0,0,2}
 end
 
+test('journal web : le cache tronqué du reroll ne raccourcit pas la fenêtre du compte',function()
+    for _,legacy in ipairs({true,false}) do
+        local A,fire=load(); local cache,open,tick,reading=nativeJournal(A,fire)
+        local full={n=3,movement('deposit','Alpha',7),movement('withdraw','Beta',6),movement('deposit','Gamma',5)}
+        cache[1]=full; open(1); tick()
+        local db,main,private=LiLiBanqueDB,LiLiBanqueState,LiLiBanqueJournal
+        local prior=db.itemJournal[1]; if legacy then prior.nativeOrder=nil end
+        local function login(name,state,at)
+            A,fire=load(); NOW=math.floor(at); LiLiBanqueDB=db; LiLiBanqueState=state; LiLiBanqueJournal=private
+            GetUnitName=function() return name end; fire('PLAYER_LOGIN'); eq(A.name,name)
+            cache,open,tick,reading=nativeJournal(A,fire)
+            cache[1]={n=2,full[2],full[3]}; open(1); tick()
+            eq(A.db.itemJournal[1],prior); eq(#prior.rows,3)
+            eq(PY_CHECK(LiLiBanque.Export.build(A.db),A.db),'ok')
+        end
+        local name=A.name
+        login('Velka Fictive',{},NOW+60); eq(reading(1),nil)
+        login(name,main,NOW+60); eq(#reading(1).rows,3)
+        cache[1]={n=3,movement('withdraw','Delta',1),full[1],full[2]}; tick()
+        eq(A.db.itemJournal[1].rows[1].actor,'Delta'); eq(A.db.itemJournal[1].nativeOrder,'WDW')
+        eq(#SIDE,0)
+    end
+end)
+
 test('journal web : une fenêtre héritée identique exige une nouvelle lecture native confirmée',function()
     local A,fire=load()
     local old={guild=A.guild,character=A.name,name='Le Bazar',observedAt=NOW-18000,rows={
@@ -420,6 +444,7 @@ test('journal web : borne l’export sans tronquer le journal local',function()
     eq(#assert(reading(1),'la fenêtre native doit rester visible').rows,102)
     local rows=A.db.itemJournal[1].rows
     eq(#rows,100); eq(rows[1].count,1); eq(rows[100].count,100)
+    eq(A.db.itemJournal[1].nativeOrder,'.'..string.rep('D',100))
 end)
 
 test('journal web : le journal visible sans nouveau clic ne lance ni requête ni lecture objet',function()
@@ -480,22 +505,42 @@ test('journal web : les déplacements restent locaux et ne redatent pas le journ
     assert(reading(2)~=localBefore); eq(A.db.itemJournal[2],snap)
 end)
 
-test('journal web : rotation native malgré la même projection après filtrage des déplacements',function()
-    local A,fire=load(); local cache,open,tick,reading=nativeJournal(A,fire)
+local function itemRotation(delay)
+    local A,fire=load(); NOW=1794900000
+    local cache,open,tick,reading=nativeJournal(A,fire)
+    local function export()
+        local copy=LiLiBanque.Core.copy(A.db)
+        copy.guild='La Bande à Li Li'; copy.stock={}
+        local text=LiLiBanque.Export.build(copy)
+        eq(PY_CHECK(text,copy),'ok')
+        if os.getenv('LILI_TEST_ITEM_EXPORTS')=='1' then print(text) end
+    end
     local n=25
     local before={n=n}
     for i=1,n-1 do before[i]=movement('move','Déplacement Fictif',i,1,2); before[i][10]=0 end
     before[n]=movement('deposit','Aulne Fictif',7); before[n][10]=0
     cache[1]=before; open(1); tick()
     local old=assert(A.db.itemJournal[1]); eq(#old.rows,1); eq(old.rows[1].hours,0)
-    NOW=NOW+7200; open(1)
+    export()
+    NOW=NOW+delay; open(1)
     local after={n=n,movement('deposit','Aulne Fictif',7)}; after[1][10]=0
-    for i=2,n do after[i]=movement('move','Déplacement Fictif',i-1,1,2); after[i][10]=2 end
+    for i=2,n do after[i]=movement('move','Déplacement Fictif',i-1,1,2); after[i][10]=math.floor(delay/3600) end
     cache[1]=after; fire('GUILDBANKLOG_UPDATE'); tick()
     local latest=reading(1); assert(latest.observedAt>old.observedAt); eq(latest.rows[1].kind,'deposit')
     local snap=A.db.itemJournal[1]
     eq(snap.observedAt,latest.observedAt); eq(#snap.rows,1); eq(snap.rows[1].hours,0)
-    eq(PY_CHECK(LiLiBanque.Export.build(A.db),A.db),'ok')
+    eq(old.nativeOrder,string.rep('.',n-1)..'D'); eq(snap.nativeOrder,'D'..string.rep('.',n-1))
+    eq(serialize(old.rows),serialize(snap.rows))
+    local E=LiLiBanque.Export
+    hasnt(E.json(E.payload(A.db)),'Déplacement Fictif')
+    export()
+    fire('PLAYER_LOGIN'); NOW=NOW+20; open(1); tick()
+    eq(A.db.itemJournal[1],snap,'une relecture après rechargement conserve la preuve sans redater')
+end
+
+test('journal web : rotation native malgré la même projection après filtrage des déplacements',function()
+    itemRotation(60)
+    itemRotation(7200)
 end)
 
 test('journal web : rotation à contenu natif identique si la baisse d’âge est confirmée après requête',function()
@@ -669,7 +714,7 @@ test('objets : SavedVariables compte et personnage séparées, journal absent de
     A.sync:hello(); for _=1,80 do NOW=NOW+0.5; A.sync:tick(NOW,false) end
     assert(#packets>0)
     for _,fields in ipairs(packets) do
-        for _,field in ipairs(fields) do hasnt(field,'Témoin local'); hasnt(field,'item:2318') end
+        for _,field in ipairs(fields) do hasnt(field,'Témoin local'); hasnt(field,'item:2318'); hasnt(field,'nativeOrder') end
     end
     local B=load(); guildBank(B); LiLiBanqueDB=db
     GetUnitName=function() return 'Reroll Fictif' end
@@ -807,7 +852,7 @@ test('relevé : total visible, confirmation par ouverture ou Relever, pas par mo
     local function answer() run(1); fire('GUILDBANKBAGSLOTS_CHANGED'); run(0.5) end
     fire('GUILDBANKFRAME_OPENED'); has(A:stockText(),'relevé en cours'); answer()
     eq(#stockChats(),1); has(stockChats()[1],'1 onglet, 20 objets')
-    MOCK.currentTab=2; answer()
+    MOCK.currentTab=2; answer(); eq(A.db.stock[2],nil); answer()
     eq(A:stockText(),'Coffre : 2 onglets, 23 objets'); eq(#stockChats(),1)
     for i=4,8 do
         MOCK.tabs[2].slots[98].count=i; fire('GUILDBANKBAGSLOTS_CHANGED'); answer()

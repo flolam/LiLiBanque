@@ -3,7 +3,7 @@ local A={guild='La Bande à Li Li',newLines=0,nextBank=0,nextQuery=0,nextRoster=
 -- Enum.PlayerInteractionType.GuildBanker = 10 (PlayerInteractionManagerConstantsDocumentation, Forever 1.60.1).
 local GUILD_BANKER=10
 local KINDS={deposit=true,withdraw=true,repair=true,withdrawForTab=true,buyTab=true,depositSummary=true}
-local MONEY_UNCONFIRMED='Journal d’or : cache inchangé, relevé précédent conservé'
+local MONEY_UNCONFIRMED='Journal d’or : réponse non confirmée, relevé précédent conservé'
 local floor=math.floor
 local function shortError(err)
     local s=tostring(err==nil and '?' or err):gsub('^.-AddOns[/\\]LiLiBanque[/\\]',''):gsub('[\r\n]+',' ')
@@ -172,10 +172,10 @@ function A:inactiveReason()
     end
     return 'inactif : '..(self.status or 'en attente')
 end
-function A:recordMoney()
+function A:recordMoney(confirmed)
     if not self:active() then return end
     local copper=safe(GetGuildBankMoney)
-    if type(copper)=='number' then C.money(self.db,now(),copper); self.lastMoney=copper end
+    if type(copper)=='number' then C.money(self.db,now(),copper,self.name,confirmed); self.lastMoney=copper end
 end
 function A:startBankRequest()
     if not self:active() or not self.bankOpen then return end
@@ -237,6 +237,12 @@ function A:scanMoney()
     -- An answer to the item log can arrive first: wait a little before calling it empty.
     if n==0 then self.emptyAt=self.emptyAt or clock(); return end
     self.emptyAt=nil
+    -- The shared event can expose a partial prefix or suffix. Never promote
+    -- it to an overlap, a rollover, or a fresh scan. Keep the same bounded
+    -- request alive for the actual reply, even after a character switch.
+    local checkpoint=self.journal.checkpoints.ledger
+    local minimum=self.journal.moneyWindowSize or #(self.journal.moneyRows or checkpoint and checkpoint.ids or {})
+    if n<minimum then self.unchangedMoney=true; return end
     local rows={}; local at=now(); local skipped=0
     for i=1,n do
         local kind,name,copper,y,m,d,h=safe(GetGuildBankMoneyTransaction,i)
@@ -265,10 +271,16 @@ function A:scanMoney()
     self.skipped=skipped; self.lastCount=#rows
     -- The item and gold logs emit the same unindexed event. An identical
     -- native window is no evidence of a new reply. Keep awaiting the gold log.
-    if sameMoneyRows(self.journal.moneyRows,rows) then self.unchangedMoney=true; return end
+    if #rows==0 or sameMoneyRows(self.journal.moneyRows,rows) then self.unchangedMoney=true; return end
     local gap
     self.newLines,gap=C.scan(self.db,self.journal,'ledger',order(rows,false),at,self.name)
     self.journal.moneyRows=rows
+    self.journal.moneyWindowSize=n -- includes unsupported native transaction kinds
+    if C.validScanAt(at,at) then
+        local goldScans=self.db.goldScans or {}
+        goldScans[self.name]=math.max(goldScans[self.name] or 0,at)
+        self.db.goldScans=goldScans
+    end
     if gap then
         printFR('|cffff6060Attention : '..self:gapText()..'|r')
         safe(PlaySound,SOUNDKIT and SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON or 856)
@@ -370,6 +382,7 @@ end
 function A:observeStockTab(t)
     local selected=safe(GetCurrentGuildBankTab)
     if selected~=self.stockTab then
+        if self.stockTab then self.stockSwitched=true end
         self.stockTab=selected; self.stockObserved=nil
         -- A selection change voids the prior query, event and empty confirmation.
         -- Schedule the newly displayed tab even if no slot event arrived yet.
@@ -398,7 +411,7 @@ function A:queryStock(scan,tab)
     -- stale yet fully readable cache without trusting the event's origin.
     if not scan.secondEmpty and scan.conflictTab then
         scan.baseline=self:readStock(tab) -- only a demonstrable post-query change can resolve a conflict
-    elseif not scan.secondEmpty and self.db.stock[tab] then
+    elseif not scan.secondEmpty and (self.db.stock[tab] or self.stockSwitched) then
         scan.baseline=self.stockObserved or self:readStock(tab)
     end
     scan.pending=tab; scan.askedAt=clock(); scan.readAt=nil; scan.issued=false
@@ -488,6 +501,10 @@ function A:tickStock(t)
     end
     local tab=scan.pending
     if selected~=tab then return end
+    if scan.confirmStockAt and t>=scan.confirmStockAt and not scan.readAt then
+        scan.confirmStockAt=nil; scan.secondStock=true
+        return self:queryStock(scan,tab)
+    end
     if scan.confirmAt and t>=scan.confirmAt then
         scan.confirmAt=nil; scan.secondEmpty=true
         return self:queryStock(scan,tab)
@@ -505,6 +522,15 @@ function A:tickStock(t)
             -- Wait for another signal for the same pending query.
             scan.readAt=nil
             scan.pendingReason='cache inchangé ; relevé précédent conservé'
+            self.stockStatus='Coffre : '..scan.pendingReason
+            self:updateUI(); return
+        elseif snapshot and items>0 and not old and not scan.secondStock and sameStock(snapshot,scan.baseline,true) then
+            -- After switching tabs, an event from the previous selection can
+            -- expose a stale full cache even on the first visit by this peer.
+            -- Accept a real change immediately, or wait for a separate query
+            -- and post-query signal, never two wakeups for the same query.
+            scan.readAt=nil; scan.confirmStockAt=scan.confirmStockAt or t+STOCK_SPACING
+            scan.pendingReason='contenu non confirmé ; aucun relevé enregistré'
             self.stockStatus='Coffre : '..scan.pendingReason
             self:updateUI(); return
         elseif snapshot and items==0 and not scan.secondEmpty and (not old or old.name~=snapshot.name or next(old.slots)) then
@@ -623,8 +649,11 @@ local function savedItemJournal(self,tab,name)
 end
 local function recordItemJournalExport(self,tab,name,observedAt,rows,localPrevious,exportAgeRotation)
     if not integer(observedAt,1,4102444800) then return end
-    local out,first={},nil
+    -- Preserve native positions, never the identity, item or tabs of a move.
+    -- Stop the mask at the same bound as the projected rows.
+    local out,first,order={},nil,{}
     for i,r in ipairs(rows) do
+        order[i]=r.kind=='deposit' and 'D' or r.kind=='withdraw' and 'W' or '.'
         if r.kind=='deposit' or r.kind=='withdraw' then
             first=first or i
             out[#out+1]={kind=r.kind,actor=r.actor,item=r.item,label=r.label,count=r.count,
@@ -642,7 +671,7 @@ local function recordItemJournalExport(self,tab,name,observedAt,rows,localPrevio
     end
     if type(self.db.itemJournal)~='table' then self.db.itemJournal={} end
     -- Replace a whole immutable entry; the frame-sliced export can retain this version.
-    self.db.itemJournal[tab]={name=name,observedAt=observedAt,rows=out}
+    self.db.itemJournal[tab]={name=name,observedAt=observedAt,rows=out,nativeOrder=table.concat(order)}
 end
 function A:readItemJournal(tab)
     local n=safe(GetNumGuildBankTransactions,tab)
@@ -687,9 +716,18 @@ function A:observeItemJournalQuery(tab)
     -- bootstrap an export after confirming it again with fresh native reads.
     -- Otherwise require a coherent change after the query.
     local advanced=previous and itemWindowShift(baseline,previous.rows)
-    local bootstrap=previous and not savedItemJournal(self,tab,name) and sameWindow(baseline,previous.rows)
+    local shared=savedItemJournal(self,tab,name)
+    -- An alt may have no local history. A confirmed account export is still
+    -- a lower bound on the native size, not a local view for this character.
+    -- Count move positions too, but never require as many *projected* rows:
+    -- a new move may legitimately displace a deposit in a full window.
+    local minimum=shared and #shared.rows or 0
+    if shared and type(shared.nativeOrder)=='string' and #shared.nativeOrder<=ITEM_JOURNAL_LIMIT then
+        minimum=math.max(minimum,#shared.nativeOrder)
+    end
+    local bootstrap=previous and not shared and sameWindow(baseline,previous.rows)
     self.itemLogRead={tab=tab,name=name,baseline=baseline,allowBaseline=not previous or advanced or bootstrap,
-        minRows=math.max(baseline and #baseline or 0,previous and #previous.rows or 0),
+        minRows=math.max(minimum,baseline and #baseline or 0,previous and #previous.rows or 0),
         due=t+ITEM_JOURNAL_INTERVAL,expires=t+ITEM_JOURNAL_SECONDS}
 end
 function A:tickItemJournal(t)
@@ -753,7 +791,7 @@ function A:bankClosed()
         local detail=self.stockScan.pendingReason
         self:finishStock('banque fermée avant la fin du relevé'..(detail and ' — '..detail or ' ; relevé précédent conservé'))
     end
-    self.stockDue=nil; self.stockRefresh=nil; self.stockTab=nil; self.stockNextQuery=nil; self.stockObserved=nil
+    self.stockDue=nil; self.stockRefresh=nil; self.stockTab=nil; self.stockSwitched=nil; self.stockNextQuery=nil; self.stockObserved=nil
     self.bankOpen=false; self:updateUI()
 end
 function A:scanNow()
@@ -875,7 +913,7 @@ function A:command(text)
                 updateNoticeEnabled=st.updateNoticeEnabled,lastUpdateNotice=st.lastUpdateNotice}
             self.db=nil; self.state=nil; self.journal=nil; self.sync=nil; self.confirmUntil=nil; self.last=nil
             self.stockScan=nil; self.stockDue=nil; self.stockRefresh=nil; self.stockStatus=nil; self.stockManual=nil
-            self.stockTab=nil; self.stockNextQuery=nil; self.stockObserved=nil
+            self.stockTab=nil; self.stockSwitched=nil; self.stockNextQuery=nil; self.stockObserved=nil
             self.stockBought=nil; self.stockVisible=nil; self.stockMeta=nil
             self.itemLogRead=nil; self.unchangedMoney=nil; self.moneyUnconfirmed=nil
             self:init(); printFR('données locales réinitialisées. Les autres officiers pourront les resynchroniser.')
@@ -912,8 +950,8 @@ function A:onEvent(event,...)
     elseif event=='GUILDBANKLOG_UPDATE' then self:scanMoney()
     elseif event=='GUILDBANK_UPDATE_MONEY' then
         if self:active() and self.bankOpen then
-            self:recordMoney()
-            -- A deposit just happened: read the money log again shortly.
+            self:recordMoney(true)
+            -- Check for a movement shortly; the balance alone proves no deposit.
             if not self.pending then self.nextBank=math.min(self.nextBank,clock()+2) end
             self:updateUI()
         end
